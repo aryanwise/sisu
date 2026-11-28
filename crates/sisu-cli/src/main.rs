@@ -3,6 +3,7 @@ mod commands;
 mod config;
 mod display;
 mod input;
+mod llm;
 mod session;
 
 use clap::{CommandFactory, FromArgMatches};

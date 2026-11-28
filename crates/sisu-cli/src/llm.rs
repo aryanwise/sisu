@@ -1,12 +1,51 @@
+//! CLI chat transport and persisted message types.
+//! Core agent runtimes handle structured execution tasks separately.
+
 use std::{error::Error, fmt, time::Duration};
 
 use reqwest::{Client, Response, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, time::timeout};
 use tokio_stream::StreamExt;
 
-use super::{LlmConfig, ModelMessage};
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmConfig {
+    pub temperature: f32,
+    pub num_ctx: u64,
+    pub json_mode: bool,
+}
+
+impl LlmConfig {
+    pub fn deterministic() -> Self {
+        Self {
+            temperature: 0.0,
+            num_ctx: 8192,
+            json_mode: true,
+        }
+    }
+    pub fn conversational() -> Self {
+        Self {
+            temperature: 0.7,
+            num_ctx: 4096,
+            json_mode: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageRole {
+    System,
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelMessage {
+    pub role: MessageRole,
+    pub content: String,
+}
 
 const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -133,38 +172,6 @@ impl ModelClient {
         // Keep terminal diagnostics bounded; the server may return an HTML error page.
         let message: String = message.chars().take(2048).collect();
         Err(LlmError::Api(format!("HTTP {status}: {message}")))
-    }
-
-    pub async fn generate(
-        &self,
-        model: &str,
-        prompt: String,
-        system: Option<String>,
-        config: LlmConfig,
-    ) -> Result<String, LlmError> {
-        let mut body = self.request_body(model, &config)?;
-        body["prompt"] = json!(prompt);
-        if let Some(system) = system {
-            body["system"] = json!(system);
-        }
-        timeout(self.timeout, async {
-            let response = self.response("api/generate", &body).await?;
-            let value: Value = serde_json::from_slice(&read_limited(response).await?)
-                .map_err(|e| LlmError::InvalidResponse(e.to_string()))?;
-            reject_api_error(&value)?;
-            if value.get("done").and_then(Value::as_bool) != Some(true) {
-                return Err(LlmError::InvalidResponse(
-                    "generation ended without a completion marker".into(),
-                ));
-            }
-            value
-                .get("response")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| LlmError::InvalidResponse("missing response text".into()))
-        })
-        .await
-        .map_err(|_| LlmError::Timeout(self.timeout))?
     }
 
     pub async fn chat(
@@ -335,17 +342,4 @@ async fn stream_record(
             .map_err(|_| LlmError::Cancelled)?;
     }
     Ok(value.get("done").and_then(Value::as_bool) == Some(true))
-}
-
-/// Convenience entry point with local defaults. Applications that expose
-/// endpoint/timeout settings should retain a `ModelClient` instead.
-pub async fn call_model(
-    model: &str,
-    user_prompt: String,
-    system_prompt: Option<String>,
-    config: LlmConfig,
-) -> Result<String, LlmError> {
-    ModelClient::new("http://localhost:11434", Duration::from_secs(120))?
-        .generate(model, user_prompt, system_prompt, config)
-        .await
 }

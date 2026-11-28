@@ -22,3 +22,6 @@ code_milestone_response.txt
 # Local CLI conversation state (project configuration can be committed)
 .sisu/sessions/
 .sisu/history.txt
+
+# References
+reference_codes/

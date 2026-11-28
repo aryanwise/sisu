@@ -1,11 +1,10 @@
 use crate::commands::{self, Command};
 use crate::config::Config;
 use crate::display::{Display, Event};
+use crate::llm::{LlmConfig, MessageRole, ModelClient, ModelMessage};
 use crate::session::{Mode, SessionHandle, SessionStore};
 use serde_json::{Value, json};
-use sisu_core::{
-    LlmConfig, MessageRole, ModelClient, ModelMessage, PROJECT_SYSTEM_PROMPT, parse_project_plan,
-};
+use sisu_core::{PROJECT_SYSTEM_PROMPT, parse_project_plan};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};

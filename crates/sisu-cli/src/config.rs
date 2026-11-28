@@ -133,7 +133,7 @@ impl Config {
         }
         // Use the transport's complete URL parser as well as the secret guard
         // above. This constructs a client but performs no provider request.
-        sisu_core::ModelClient::new(
+        crate::llm::ModelClient::new(
             &self.endpoint,
             std::time::Duration::from_secs(self.timeout_secs),
         )

@@ -1,5 +1,6 @@
+use crate::llm::ModelMessage;
 use serde::{Deserialize, Serialize};
-use sisu_core::{ModelMessage, ProjectPlan};
+use sisu_core::ProjectPlan;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;

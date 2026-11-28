@@ -1,7 +1,8 @@
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 // State Types
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default, JsonSchema)]
 pub enum TaskStatus {
     #[default]
     Pending,
@@ -12,7 +13,7 @@ pub enum TaskStatus {
     Failed(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Milestone {
     pub id: String,
     pub title: String,
@@ -22,24 +23,24 @@ pub struct Milestone {
     #[serde(default)]
     pub status: TaskStatus,
     #[serde(default)]
-    pub attempts: u32, // Tracks how many compiler/test retries this milestone took
+    pub attempts: u32,
     #[serde(default)]
-    pub artifacts: Vec<String>, // Files created/modified during this milestone (e.g., "src/main.rs")
+    pub artifacts: Vec<String>,
     #[serde(default)]
-    pub last_error: Option<String>, // Captures compiler/sandbox stderr if it failed
+    pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectPlan {
     pub goal: String,
-    pub language: String,      // e.g. "rust", "python", "typescript", "cpp"
-    pub check_command: String, // e.g. "cargo check", "python -m py_compile", "npx tsc --noEmit"
+    pub language: String,
+    pub check_command: String,
     #[serde(default)]
-    pub dependencies: Vec<String>, // Package names, separate from milestone depends_on IDs
+    pub dependencies: Vec<String>,
     pub milestones: Vec<Milestone>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GeneratedPayload {
     pub files: Vec<FileWrite>,
@@ -47,9 +48,25 @@ pub struct GeneratedPayload {
     pub add_dependencies: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FileWrite {
     pub path: String,
     pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FilePatch {
+    pub file: String,
+    pub original_snippet: String,
+    pub replacement_snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RepairPayload {
+    pub patches: Vec<FilePatch>,
+    #[serde(default)]
+    pub add_dependencies: Vec<String>,
 }
