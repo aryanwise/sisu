@@ -2,6 +2,7 @@ pub mod agent;
 pub mod languages;
 pub mod models;
 pub mod orchestrator;
+pub mod repair;
 pub mod sandbox;
 pub mod state;
 pub mod syntax;
