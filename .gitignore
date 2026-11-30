@@ -1,0 +1,28 @@
+# Rust
+target/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+crates/.DS_Store
+
+# Secrets
+.env
+.env.*
+
+# Editor
+.vscode/
+
+# Test project
+project/
+code_milestone_response.txt
+
+# Local CLI conversation state (project configuration can be committed)
+.sisu/sessions/
+.sisu/history.txt
+
+# References
+reference_codes/
+extension/
