@@ -22,4 +22,8 @@ tree-sitter-json = "0.24"
 tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
+regex = "1"
+sha2 = "0.10"
+hex = "0.4"
+walkdir = "2"
 

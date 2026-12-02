@@ -4,7 +4,10 @@ use crate::display::{Display, Event};
 use crate::llm::{LlmConfig, MessageRole, ModelClient, ModelMessage};
 use crate::session::{Mode, SessionHandle, SessionStore};
 use serde_json::{Value, json};
-use sisu_core::{PROJECT_SYSTEM_PROMPT, parse_project_plan};
+use sisu_core::{
+    CommandRunner, PROJECT_SYSTEM_PROMPT, RepairStatus, SisuEngine, WorkspaceState, init_workspace,
+    parse_project_plan,
+};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -273,10 +276,67 @@ impl<'a> App<'a> {
                 require_action(action.as_deref(), "status", "sandbox status")?;
                 self.output("sandbox", json!({"available":false,"reason":"No sandbox backend implemented. Execution is disabled."}))?;
             }
-            Command::Run { .. } | Command::Check | Command::Retry { .. } => return Err("Execution unavailable: no sandbox backend or verifier is implemented. You can create and validate plans with /plan.".into()),
+            Command::Init { force } => {
+                let report = init_workspace(&self.workspace, force).map_err(|e| e.to_string())?;
+                self.output("init", json!(report))?;
+            }
+            Command::Check {
+                repair,
+                command,
+                max_attempts,
+            } => {
+                self.run_check_or_repair(repair, command, max_attempts)
+                    .await?;
+            }
+            Command::Run { .. } | Command::Retry { .. } => return Err("Execution unavailable: no sandbox backend or verifier is implemented. You can create and validate plans with /plan.".into()),
             Command::Diff | Command::Checkpoint | Command::Restore { .. } => return Err("Workspace snapshots are not implemented; diff/checkpoint/restore are unavailable.".into()),
         }
         Ok(false)
+    }
+
+    async fn run_check_or_repair(
+        &mut self,
+        repair: bool,
+        command_override: Option<String>,
+        max_attempts: Option<usize>,
+    ) -> Result<(), String> {
+        if !repair {
+            let state = WorkspaceState::load(&self.workspace).map_err(|e| e.to_string())?;
+            let command = command_override
+                .or_else(|| state.config.resolve_check_command(&self.workspace))
+                .ok_or_else(|| {
+                    "No check command configured in .sisu/config.toml and none could be auto-detected. Run `sisu init` or pass `--command`.".to_string()
+                })?;
+            let runner = CommandRunner::new(state.config.command_timeout_secs);
+            let result = runner
+                .run_check(&self.workspace, &command)
+                .await
+                .map_err(|e| e.to_string())?;
+            if !result.success {
+                self.exit_code = 1;
+            }
+            self.output("check", json!(result))?;
+            return Ok(());
+        }
+
+        let model_ref = if self.config.model.contains('/') {
+            self.config.model.clone()
+        } else {
+            format!("ollama/{}", self.config.model)
+        };
+        let engine = SisuEngine::with_ollama(model_ref, None).map_err(|e| e.to_string())?;
+        let report = engine
+            .repair_workspace(&self.workspace, command_override.as_deref(), max_attempts)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !matches!(
+            report.status,
+            RepairStatus::AlreadyPassing | RepairStatus::Resolved
+        ) {
+            self.exit_code = 1;
+        }
+        self.output("repair", json!(report))?;
+        Ok(())
     }
 
     fn status(&mut self) -> Result<(), String> {

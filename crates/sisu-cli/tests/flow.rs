@@ -517,3 +517,51 @@ fn resumed_session_rejects_symlink_event_journal_without_touching_target() {
         "untouched journal target"
     );
 }
+
+#[test]
+fn init_creates_workspace_files_and_check_reports_diagnostics() {
+    let workspace = Workspace::new();
+    let init = workspace
+        .command("http://127.0.0.1:1")
+        .arg("init")
+        .output()
+        .unwrap();
+    assert_success(&init);
+    let init_events = events(&init);
+    assert!(init_events.iter().any(|e| e["kind"] == "init"));
+    assert!(workspace.0.join("AGENTS.md").is_file());
+    assert!(workspace.0.join(".sisu/milestones.md").is_file());
+    assert!(workspace.0.join(".sisu/logs.jsonl").is_file());
+    assert!(workspace.0.join(".sisu/config.toml").is_file());
+
+    // Run `sisu check --command` on a passing command and verify JSON output.
+    let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let check_ok = workspace
+        .command("http://127.0.0.1:1")
+        .env("PATH", &path_env)
+        .args(["check", "--command", "sh -c 'exit 0'"])
+        .output()
+        .unwrap();
+    assert_success(&check_ok);
+    let ok_events = events(&check_ok);
+    assert!(
+        ok_events
+            .iter()
+            .any(|e| e["kind"] == "check" && e["data"]["success"] == true)
+    );
+
+    // Failing check returns exit code 1 with structured check payload.
+    let check_fail = workspace
+        .command("http://127.0.0.1:1")
+        .env("PATH", &path_env)
+        .args(["check", "--command", "sh -c 'exit 1'"])
+        .output()
+        .unwrap();
+    assert_eq!(check_fail.status.code(), Some(1));
+    let fail_events = events(&check_fail);
+    assert!(
+        fail_events
+            .iter()
+            .any(|e| e["kind"] == "check" && e["data"]["success"] == false)
+    );
+}

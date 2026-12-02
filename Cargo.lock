@@ -6197,10 +6197,13 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures",
+ "hex",
+ "regex",
  "rig",
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror",
  "tokio",
@@ -6212,6 +6215,7 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+ "walkdir",
 ]
 
 [[package]]

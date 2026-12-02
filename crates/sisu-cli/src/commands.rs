@@ -83,10 +83,26 @@ pub enum Command {
     Exit,
     /// Check workspace access, configuration, and provider connectivity.
     Doctor,
+    /// Initialize a Sisu workspace (`AGENTS.md`, `.sisu/milestones.md`, `.sisu/logs.jsonl`, `.sisu/config.toml`).
+    Init {
+        /// Overwrite existing Sisu template files.
+        #[arg(long)]
+        force: bool,
+    },
     /// Execute a milestone (unavailable until a sandbox backend is implemented).
     Run { milestone: Option<String> },
-    /// Verify generated files (requires execution support).
-    Check,
+    /// Verify the workspace check/test command and optionally run the deterministic repair loop.
+    Check {
+        /// Run the Sisu deterministic repair pipeline automatically on failures.
+        #[arg(long)]
+        repair: bool,
+        /// Override the check command from `.sisu/config.toml` or auto-detection.
+        #[arg(long)]
+        command: Option<String>,
+        /// Maximum repair attempts when `--repair` is enabled.
+        #[arg(long)]
+        max_attempts: Option<usize>,
+    },
     /// Retry a milestone (requires execution support).
     Retry { milestone: Option<String> },
     /// Show tracked workspace changes (requires workspace snapshots).
@@ -146,6 +162,8 @@ pub fn command_completions() -> Vec<String> {
             "/context remove",
             "/sessions list",
             "/sandbox status",
+            "/init",
+            "/check --repair",
         ]
         .into_iter()
         .map(str::to_string),

@@ -59,18 +59,8 @@ impl RigRuntime {
         }
     }
 
-    fn strip_markdown_fences(raw: &str) -> &str {
-        let trimmed = raw.trim();
-        let Some(rest) = trimmed.strip_prefix("```") else {
-            return trimmed;
-        };
-
-        let body = rest
-            .split_once('\n')
-            .map(|(_, after_newline)| after_newline)
-            .unwrap_or(rest);
-
-        body.strip_suffix("```").unwrap_or(body).trim()
+    fn strip_markdown_fences(raw: &str) -> String {
+        crate::patcher::extract_json_block(raw)
     }
 
     async fn stream_and_parse<T: DeserializeOwned>(
@@ -142,7 +132,7 @@ impl RigRuntime {
 
             let cleaned = Self::strip_markdown_fences(&raw_output);
 
-            match serde_json::from_str::<T>(cleaned) {
+            match serde_json::from_str::<T>(&cleaned) {
                 Ok(data) => {
                     self.emit(AgentEvent::Usage(total_usage.clone()));
                     return Ok(LlmResponse {
