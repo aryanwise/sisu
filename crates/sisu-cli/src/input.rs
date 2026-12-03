@@ -127,10 +127,18 @@ impl Editor {
             self.completions.clear();
             let text = text.replace("\r\n", "\n").replace('\r', "\n");
             let line = text.strip_suffix('\n').unwrap_or(&text);
-            // A copied command can carry a final clipboard newline. A later Enter
-            // still submits it, while multiline pastes remain literal drafts.
-            self.draft.standalone_paste = self.is_empty() && !line.contains('\n');
-            let insertion = if self.draft.standalone_paste && line.starts_with('/') {
+            let single_line = !line.contains('\n');
+            let draft = self.draft.text.get_buffer();
+            let in_command = self.draft.text.insertion_point() > 0
+                && !self.draft.pasted_prefix
+                && draft.starts_with('/')
+                && !draft.starts_with("//")
+                && !draft.contains('\n');
+            // Copied commands and their arguments can carry one final clipboard newline.
+            self.draft.standalone_paste = self.is_empty() && single_line;
+            let strip_final_newline =
+                self.draft.standalone_paste && line.starts_with('/') || single_line && in_command;
+            let insertion = if strip_final_newline {
                 line
             } else {
                 self.draft.pasted_prefix |= self.draft.text.insertion_point() == 0;
@@ -511,6 +519,38 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn a_pasted_session_id_with_a_clipboard_newline_completes_the_command() {
+        let mut editor = editor();
+        editor.prefill("/resume ");
+        editor.paste("test-session\r\n".into());
+        assert_eq!(
+            editor
+                .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &[])
+                .unwrap(),
+            Some(Submission::Command {
+                command: Command::Resume {
+                    id: "test-session".into(),
+                },
+                line: "/resume test-session".into(),
+            })
+        );
+
+        editor.prefill("/resume ");
+        editor.paste("first\nsecond\n".into());
+        assert_eq!(
+            editor.submit().unwrap(),
+            Some(Submission::Prompt("/resume first\nsecond\n".into()))
+        );
+
+        editor.prefill("//resume ");
+        editor.paste("test-session\r\n".into());
+        assert_eq!(
+            editor.submit().unwrap(),
+            Some(Submission::Prompt("/resume test-session\n".into()))
+        );
     }
 
     #[test]

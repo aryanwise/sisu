@@ -9,6 +9,7 @@ name = "sisu"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
 sisu-core = { path = "../sisu-core" }
 clap = { version = "4", features = ["derive"] }
 crossterm = { version = "0.28.1", features = ["event-stream"] }

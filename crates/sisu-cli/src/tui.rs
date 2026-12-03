@@ -1,4 +1,6 @@
 //! The terminal owns rendering and input; the command worker owns the session.
+mod clipboard;
+mod selection;
 mod view;
 
 use std::collections::VecDeque;
@@ -12,7 +14,7 @@ use crossterm::cursor::Show;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event as TerminalEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-    MouseEventKind,
+    MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -20,12 +22,14 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Position;
 use serde_json::Value;
 use sisu_core::{AgentEvent, ProjectPlan, TaskStatus};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{MissedTickBehavior, interval};
 use tokio_stream::StreamExt;
 
+use self::selection::Selection;
 use crate::commands::{self, Command};
 use crate::display::{Event, Phase, Update};
 use crate::input::{Editor, Submission};
@@ -59,6 +63,8 @@ pub async fn run(
     let mut ui = Ui::new(workspace, context_limit, no_color, editor);
     let mut dirty = true;
     let mut drawn_time = 0;
+    let mut selection_start = None;
+    let mut selection = None;
 
     while guard.0.load(Ordering::Acquire) {
         tokio::select! {
@@ -75,15 +81,55 @@ pub async fn run(
             event = terminal_events.next() => {
                 match event.transpose().map_err(terminal_error)? {
                     Some(TerminalEvent::Key(key)) if key.kind != KeyEventKind::Release => {
+                        selection_start = None;
+                        selection = None;
                         if ui.key(key, &requests)? { break; }
                     }
                     Some(TerminalEvent::Paste(text))
-                        if ui.view == Screen::Conversation && ui.started.is_none() => ui.editor.paste(text),
+                        if ui.view == Screen::Conversation && ui.started.is_none() => {
+                            selection_start = None;
+                            selection = None;
+                            ui.editor.paste(text);
+                        }
                     Some(TerminalEvent::Mouse(mouse)) => match mouse.kind {
-                        MouseEventKind::ScrollUp => ui.scroll(-1),
-                        MouseEventKind::ScrollDown => ui.scroll(1),
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                            selection_start = None;
+                            selection = None;
+                            ui.scroll(if mouse.kind == MouseEventKind::ScrollUp { -1 } else { 1 });
+                        }
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            selection_start = Some(Position::new(mouse.column, mouse.row));
+                            selection = None;
+                        }
+                        MouseEventKind::Drag(MouseButton::Left) => {
+                            if let Some(start) = selection_start {
+                                selection = Some(Selection::new(start, Position::new(mouse.column, mouse.row)));
+                            }
+                        }
+                        MouseEventKind::Up(MouseButton::Left) => {
+                            let Some(start) = selection_start.take() else { continue };
+                            let end = Position::new(mouse.column, mouse.row);
+                            if start != end || selection.is_some() {
+                                let range = Selection::new(start, end);
+                                let mut text = String::new();
+                                terminal.draw(|frame| {
+                                    ui.draw(frame);
+                                    range.paint(frame.buffer_mut(), Some(&mut text));
+                                }).map_err(terminal_error)?;
+                                selection = Some(range);
+                                if !text.trim().is_empty()
+                                    && let Err(error) = clipboard::copy(&text).await
+                                {
+                                    ui.error(&format!("Cannot copy selection: {error}"));
+                                }
+                            }
+                        }
                         _ => continue,
                     },
+                    Some(TerminalEvent::Resize(..)) => {
+                        selection_start = None;
+                        selection = None;
+                    }
                     None => break,
                     _ => {}
                 }
@@ -100,7 +146,12 @@ pub async fn run(
                 if !guard.0.load(Ordering::Acquire) { break; }
                 let elapsed = ui.elapsed().as_millis() / 100;
                 if dirty || elapsed != drawn_time {
-                    terminal.draw(|frame| ui.draw(frame)).map_err(terminal_error)?;
+                    terminal.draw(|frame| {
+                        ui.draw(frame);
+                        if let Some(range) = selection {
+                            range.paint(frame.buffer_mut(), None);
+                        }
+                    }).map_err(terminal_error)?;
                     drawn_time = elapsed;
                     dirty = false;
                 }
