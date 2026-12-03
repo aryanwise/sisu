@@ -1,17 +1,17 @@
 # Sisu CLI flow
 
-The CLI currently supports persistent conversations, explicit file context, and validated project plans through Ollama. It does not execute generated code, install dependencies, apply file changes, or provide sandbox isolation. Execution-related commands report that their capabilities are unavailable.
+The CLI supports persistent conversations, explicit file context, and validated project plans through Ollama. Build mode implements the goal directly, prepares the project environment, and uses the workspace check and AST repair to verify and fix its changes. `/build --use-plan` explicitly selects milestone execution.
 
 ## Build and start
 
-Use Rust 1.89 or newer (edition 2024 and `std::fs::File::try_lock` support):
+Use Rust 1.97.1 or newer to build the workspace.
 
 ```sh
-cargo build --release -p sisu-cli
-./target/release/sisu
+cargo install --path crates/sisu-cli --locked
+sisu
 ```
 
-The examples below assume `target/release` is on `PATH`. Ollama must be reachable and the selected model installed for chat, planning, model discovery, and provider diagnostics. Read-only local commands do not require a running provider.
+Run `cargo run -p sisu-cli --` to launch a development build. Ollama must be reachable and the selected model installed for chat, planning, building, model discovery, and provider diagnostics. Read-only local commands work offline.
 
 ```sh
 sisu --help
@@ -19,57 +19,116 @@ sisu -C ./my-project --model qwen2.5-coder:7b
 sisu doctor
 ```
 
-`-C`/`--workspace` selects an existing directory; it does not create one. Without a subcommand, terminal stdin starts the interactive editor. Without a subcommand and with piped stdin, Sisu sends the input as a one-shot chat request. Stdin prompts are limited to 1 MiB and must be UTF-8.
+`-C`/`--workspace` selects an existing directory. With terminal stdin and stdout, launching without a subcommand opens the TUI. With piped stdin, launching without a subcommand sends a one-shot chat request. Stdin prompts are limited to 1 MiB and must be UTF-8.
 
-## Interactive input
+## Direct repair
 
-```text
-sisu [my-project | chat | qwen2.5-coder:7b]> Explain the current architecture.
-… /send to submit> /send
+Use `/repair [goal]` in the TUI or `sisu repair [goal]` in the shell to repair an existing project against its verifier. Sisu runs the check first. On failure it sends the current diagnostic, AST source slice, relevant dependency information, recent repair history, and any supplied goal to the model. It validates proposed patches and checks the result within the workspace repair limits. A passing initial check finishes without contacting the model.
+
+```sh
+sisu repair 'Collapse runs of spaces and underscores into one hyphen'
+sisu repair --command 'python3 -m unittest discover -s tests' --max-attempts 2
+sisu repair - < task.txt
 ```
 
-The session remains open after each response. The prompt shows workspace name, mode, and current model. Plain text is accumulated until `/send` appears on its own line. Enter adds another input line; Alt+Enter inserts a newline inside the editor. Indentation and trailing spaces are preserved.
+Use `--command` to select the verifier explicitly. Otherwise, Sisu uses `.sisu/config.toml` or the check it detects for the project. `/logs` and `/changes` show the active failure, repair attempts, and patch. The existing `[repair]` settings control the attempt limit and repeated-error detection.
 
-Commands start with `/` at the beginning of a dedicated line. `/chat <prompt>` and `/plan <goal>` send immediately. A trailing word such as `Explain /exit` remains ordinary text. Bracketed multiline pastes and lines inside fenced code blocks remain literal. Use `//exit` to include the literal line `/exit`. Command arguments accept quotes and backslash escapes; they are tokenized without executing a shell or expanding `$HOME`, substitutions, or globs.
+When a Python assertion points to a test, Sisu can follow a named import used by that assertion to a single local function. In that case it restricts the patch to the implementation file. If it cannot identify a unique target, it returns the check output for inspection.
 
-A pending draft must be submitted with `/send` or discarded with `/cancel` before another command runs. Invalid commands retain the draft. `/cancel` and Ctrl+C discard the draft while editing. EOF/Ctrl+D exits cleanly, discarding any unsent draft and retaining the saved conversation.
+## Create and run a project
 
-During a provider request, Ctrl+C cancels that request and returns to the interactive prompt. The editor is inactive while generation runs, so typing `/cancel` cannot interrupt an active request. This is not a full-duplex terminal. Partial streaming output may already have been displayed and journaled; it is not committed as an assistant message. The user message remains saved. Cancellation drops the local request; it does not guarantee that a remote Ollama server immediately stops inference. Cancellation in a one-shot invocation returns exit code 130; command errors return 1, argument-parsing errors return 2, and success returns 0.
+Use Git and the appropriate language tools for a starter project. Install the TypeScript compiler so `tsc` is available on the command path or under the project's `node_modules/.bin`.
 
-Tab completes commands, saved session IDs, known model names after `/models`, selected context removals, and workspace paths for `/context add`. Input history and search are provided by Reedline, with up to 1,000 history entries in `.sisu/history.txt`.
+| Template | Configured check | Starter files |
+| --- | --- | --- |
+| `rust` | `cargo test --offline` | `Cargo.toml` and `src/lib.rs` |
+| `python` | `python3 -m unittest discover -s tests` | `pyproject.toml`, `app.py`, and `tests/test_app.py` |
+| `typescript` | `tsc --noEmit` | `package.json`, `tsconfig.json`, and `src/index.ts` |
+
+```sh
+sisu create my-rust-app --template rust
+sisu create my-python-app --template python
+sisu create my-ts-app --template typescript
+sisu -C my-rust-app
+```
+
+Create accepts a new or empty directory. It writes the starter, Sisu settings, and ignore rules, initializes Git, and prints the workspace path. In the TUI, `/create my-rust-app --template rust` also switches to the new workspace. `sisu init` adds Sisu settings to an existing project.
+
+To switch to an existing project, paste its directory path into an empty prompt and press Enter, or use `/open "../another project"` (`/cd` is an alias). Relative paths resolve from the active workspace. Sisu saves the previous session and loads the destination’s settings and input history. The header shows the selected workspace. Use `/sessions` and `/resume <id>` to reopen a saved conversation there.
+
+In the TUI, enter `/build Add an integer clamp function with tests` to build directly. If you want a milestone plan, use `/plan <goal>` to generate one or `/plan load <path>` to import a local JSON plan. Review the saved milestones and configured verifier with `/run --preview`, then use `/build --use-plan` or `/run` to execute that saved plan. `/run M1` runs only the named milestone when its dependencies are complete. To choose a trusted verifier explicitly, use `--command "<check>"`.
+
+A failed check triggers a bounded repair attempt. If the run still stops, open `/logs` and `/changes` to inspect the failure and applied files. Use `/retry` to recheck the attempted files and continue with the remaining milestones. `/retry M1` targets a specific failed or interrupted milestone. Sisu reuses the saved verifier. To switch verifiers after a milestone passed, generate a new plan. Reopen the session with `sisu -C my-rust-app --session SESSION_ID` if you have exited. Use `sisu -C my-rust-app sessions list` to find the ID.
+
+Generating or importing a plan replaces the previous plan and its saved milestone run details in that session. Direct Build records its own checkpoint and checks so its changes can be reviewed and restored without changing the saved plan.
+
+A plan file contains the JSON fields `goal`, `language`, `check_command`, and `milestones`, plus optional `dependencies`. Each milestone has `id`, `title`, `description`, `depends_on`, and `done_when`. The plan's suggested check is displayed for review. The workspace settings or `--command` select execution.
+
+## Review changes and restore
+
+`/diff` shows edits recorded for the saved plan. `/checkpoint [label]` saves a Git snapshot and prints its ID. `/diff CHECKPOINT_ID` compares the current workspace with that snapshot. Checkpoint diffs include new non-ignored files and leave out `.sisu` state.
+
+`/restore` previews the saved build checkpoint and `/restore --apply` restores the source, manifest, and lockfile edits recorded for that build. Sisu compares the files against their recorded contents before applying the restore. If a file changed independently, the restore stops. Generated files absent from the checkpoint can be removed, and the Git branch and staging area are preserved. Installed packages remain in `.venv`, `node_modules`, or the package manager cache.
+
+To restore selected files from a manual snapshot, preview it with `/restore CHECKPOINT_ID`, then use `/restore CHECKPOINT_ID --apply --path src/lib.rs`. Repeat `--path` to select more files. Checkpoint operations require a Git workspace.
+
+## Interactive views
+
+The conversation is the main view. The header shows the workspace, mode, and model. The status line shows the operation state, elapsed time, and token usage. A `~` marks an estimate until the provider reports counts.
+
+Help (`/help` or F1), logs (`/logs` or Ctrl+L), and changes (`/changes` or Ctrl+T) each open a full-width view. In Help, use ↑ and ↓ to highlight a command and Enter to put it into the conversation prompt for editing or submission. Enter also works when viewing a command’s details. Logs include dependency setup, repair progress, check output, and errors. Changes include recorded build edits or the active file, AST slice, and proposed replacements during repair. Saved build checks and changes return when you reopen the session. Use Esc to return to the conversation.
+
+Use the mouse wheel or scroll on a trackpad to navigate the active view the same way as ↑ and ↓. The header, status line, and conversation prompt stay in place as you scroll.
+
+Enter submits a prompt or slash command. Shift+Enter or Alt+Enter inserts a newline. Use Tab to complete commands, known models, sessions, and context paths. Ctrl+↑ and Ctrl+↓ browse the last 1,000 inputs in `.sisu/history.txt`.
+
+Type or paste commands such as `/chat <prompt>`, `/plan <goal>`, and `/build <goal>` to select an operation explicitly. Press Enter to submit. Multiline drafts stay literal. Use `//exit` to submit the literal text `/exit`. Command arguments accept quotes and backslash escapes. Invalid commands retain the draft.
+
+In the conversation, Esc or Ctrl+C cancels an active request or clears an idle draft. Ctrl+D quits. The user message remains saved on cancellation. Partial chat output can appear in the session journal. The assistant message is committed after a complete response. Cancelling stops the active verification or installer process group on Unix. Applied workspace changes are retained. The one-shot exit codes are 130 for cancellation, 1 for command errors, 2 for argument errors, and 0 for success.
 
 ## Commands
 
-Shell subcommands and interactive slash commands share the same typed command catalog and handlers. For example, `sisu context add src/main.rs` and `/context add src/main.rs` perform the same operation, though a shell invocation has its own session unless `--session` is supplied.
+Shell subcommands and interactive slash commands share a typed command catalog and handlers. For example, `sisu context add src/main.rs` and `/context add src/main.rs` perform the same operation. The shell invocation has its own session unless `--session` is supplied. The TUI also has shortcuts for opening its logs and changes views.
 
 | Interactive command | Behavior |
 | --- | --- |
-| `/help [command]` | Show generated command help and arguments. Shell forms: `sisu help [command]`, `sisu --help`. |
+| `/help [command]` | Open full-width help for all commands or the selected command. Shell forms are `sisu help [command]` and `sisu --help`. |
+| `/logs` | Open activity, saved build check output, retries, and errors. |
+| `/changes` | Open recorded build edits and current repair previews. |
 | `/chat <prompt>` | Send a conversational request, including saved conversation history. |
-| `/mode [chat\|project]` | Inspect or persist the session mode. Plain submitted text chats in `chat` mode and generates a plan in `project` mode. |
+| `/mode [chat\|plan\|build]` | Inspect or persist the session mode. Plain text follows the selected mode. New sessions start in Chat. |
 | `/model [name]` | Inspect or change the model for the current invocation. |
 | `/models` | Query installed models at the configured Ollama endpoint and update completions. |
 | `/config [show]` | Show effective settings and their origins. |
 | `/status` | Show session ID, workspace, mode, model, message count, last status/error, plan presence, and execution availability. |
+| `/open <path>` | Switch to an existing project directory. |
+| `/create <path> --template <name>` | Create a Rust, Python, or TypeScript project and switch to it. |
 | `/plan <goal>` | Generate and validate a project plan. |
 | `/plan` | Display the active session's saved plan. |
 | `/plan validate` | Validate the saved plan without calling the model. The literal goal `validate` is reserved for this operation. |
+| `/plan load <path>` | Import and validate a local JSON plan, resetting any execution statuses in the file. |
+| `/build [--language <name>] [--command <check>] <goal>` | Build the goal directly, prepare dependencies, and verify it with bounded AST repair. |
+| `/build --use-plan [--command <check>]` | Execute the session's saved plan. |
 | `/context [show]` | Show explicitly selected files, byte counts, and approximate input size. |
 | `/context add <path>` | Add a readable UTF-8 file within the workspace. |
 | `/context remove <path>` | Remove a selected file; its saved relative path also works after deletion. |
 | `/sessions [list]` | List saved sessions in the selected workspace. |
 | `/resume <id>` | Save the current session and switch to a saved session. |
 | `/new` | Save the current session and start a fresh conversation in chat mode. |
-| `/clear` | Clear the terminal while retaining conversation history; skip terminal escape sequences for redirected/JSON output. |
-| `/cancel` | Discard an input draft; use Ctrl+C during generation. |
+| `/clear` | Clear the display while retaining saved conversation history. |
+| `/cancel` | Show cancellation help. Use Esc or Ctrl+C during a request. |
 | `/exit` | Save and exit. |
 | `/doctor` | Inspect configuration and provider connectivity/model availability. Storage write errors are checked on actual saves, not by a write probe. |
-| `/sandbox [status]` | Report unavailable sandbox and execution capabilities. |
-| `/run [id]`, `/check`, `/retry [id]` | Report unavailable execution/verifier support. |
-| `/diff`, `/checkpoint`, `/restore [id]` | Report unavailable workspace snapshot support. |
-| `/send` | Submit an interactive draft; editor-only, with no shell subcommand. |
+| `/sandbox [status]` | Show whether Sisu isolates execution from the workspace. |
+| `/check [--repair]` | Run workspace checks. With `--repair`, delegate fixes and verification to `sisu-core`. |
+| `/repair [goal]` | Repair a failing workspace check directly, with an optional goal. |
+| `/run [id] [--preview] [--command <check>]` | Execute or preview the saved plan or one eligible milestone. |
+| `/retry [id] [--command <check>]` | Recheck and resume a failed or interrupted run, or retry one eligible milestone. |
+| `/diff [checkpoint]` | Show saved build changes or compare the workspace to a Git checkpoint. |
+| `/checkpoint [label]` | Save a Git snapshot and return its ID. |
+| `/restore [id] [--apply] [--path <path>]` | Preview a checkpoint restore or apply selected changes. |
 
-Model and endpoint settings are resolved for each process. `/model` changes that process's configuration; it does not rewrite configuration files or become part of the saved session. Mode, messages, plan, and selected context paths do persist.
+Model and endpoint settings are resolved for the active workspace. `/model` changes the model until you switch workspaces or exit. Set workspace defaults in `.sisu/config.json`. Sessions persist mode, messages, plan, and selected context paths.
 
 ## One-shot use and resuming
 
@@ -78,15 +137,21 @@ sisu chat "Explain dependency injection"
 printf 'Explain this error\n' | sisu chat -
 printf 'Build a small HTTP API\n' | sisu plan -
 sisu plan "Build a small HTTP API"
+sisu plan load ./plan.json
+sisu build "Add a health endpoint and tests"
+sisu --session SESSION_ID build --use-plan
 sisu sessions list
-sisu --session <id> plan validate
-sisu --session <id> chat "Use the previous answer to suggest next steps"
-sisu --session <id>
+sisu --session SESSION_ID plan validate
+sisu --session SESSION_ID run --preview
+sisu --session SESSION_ID run
+sisu --session SESSION_ID retry
+sisu --session SESSION_ID chat "Use the previous answer to suggest next steps"
+sisu --session SESSION_ID
 ```
 
-`--session <id>` silently restores the session before running the requested command, or before entering the interactive editor; it adds no startup status record to command output. `sisu resume <id>` is itself a one-shot command: it restores and prints session status, then exits. To continue interacting, use `sisu --session <id>` from a terminal. To display a saved plan in another process, use `sisu --session <id> plan`.
+Use `sisu --session <id>` from a terminal to reopen the saved conversation. The `/resume <id>` command switches sessions in the TUI. The one-shot command `sisu resume <id>` prints the session status and exits. `sisu --session <id> plan` prints the saved plan.
 
-Explicit `chat`/`plan` commands choose the operation directly, regardless of the persisted interactive mode. An invocation creates a session lazily when it first needs one; commands such as help or status can run without creating a conversation.
+Explicit `chat`, `plan`, and `build` commands choose the operation regardless of the persisted interactive mode. An invocation creates a session lazily when it first needs one. Commands such as help and status can run without creating a conversation.
 
 Global flags work before or after the subcommand:
 
@@ -100,7 +165,7 @@ Global flags work before or after the subcommand:
 | `--context-limit <tokens>` | Model context window and approximate input-size guard. |
 | `--json` | Emit newline-delimited JSON events for one-shot or piped use. Interactive `--json` is rejected. |
 | `-q`, `--quiet` | Suppress started/delta/finished events while retaining final output, errors, and cancellations. |
-| `--no-color` | Disable editor ANSI colors; `NO_COLOR` is also respected. |
+| `--no-color` | Disable TUI colors. Sisu also respects `NO_COLOR`. |
 
 Ordinary output goes to stdout; human-readable progress and errors go to stderr. `--json` emits tagged events to stdout, including errors. With `--json`, argument-parsing errors also emit an NDJSON failure record and exit with code 2. `--help` and `--version` retain their normal CLI formatting. For one final response without stream deltas, combine `--json --quiet`:
 
@@ -142,20 +207,50 @@ All fields are optional in configuration files. These example values are the def
 
 ## Context and plan boundaries
 
-File context is opt-in. Sisu does not automatically index the repository or apply `.gitignore` rules to context. Selected paths are canonicalized and must resolve to regular files inside the workspace; `.sisu` state/configuration files are excluded. Files must be UTF-8, at most 256 KiB each, and at most 1 MiB combined. Contents are read again on each request, so selection is not a file snapshot.
+Chat and Plan include workspace files selected with `/context add`. Selected paths are canonicalized and must resolve to regular files inside the workspace. `.sisu` state and configuration files are excluded. Files must be UTF-8, at most 256 KiB each, and at most 1 MiB combined. Contents are read again on each request.
+
+Build gathers a bounded selection of source files and prioritizes paths added with `/context add`. It can replace an existing file when its full contents were included in the generation request and still match the workspace copy. Goal-only Build includes the original request and detected language. Use `--language` if the language cannot be inferred.
 
 Conversation history, selected file contents, and planning instructions are assembled into the model request. A rough `ceil(UTF-8 bytes / 4)` estimate rejects requests exceeding the configured context limit rather than silently truncating history. This is not exact token counting and does not reserve output tokens or account precisely for protocol overhead. `/context` shows file/history estimates; the actual request guard also includes injected system text.
 
-Plan validation checks required text, 1–4,096 milestones, nonempty unique IDs, completion criteria, missing/repeated/self dependencies, and dependency cycles. Dependency ordering in the JSON does not need to be topological. Newly generated plans have milestone execution metadata reset to `Pending`, zero attempts, no artifacts, and no last error. Loaded plans preserve their saved statuses. Validation establishes structural validity, not correctness or successful execution. A declared `check_command` is data and is never run. Registry dependencies remain declarations and are never installed.
+Plan validation checks required text, nonempty unique milestone IDs, completion criteria, and references to earlier milestones. Newly generated and imported plans start with all milestones `Pending`, zero attempts, and empty execution history. Resuming a Sisu session retains its saved milestones and progress. Sisu saves the original planning request alongside the plan and uses it in milestone execution and repair prompts.
 
-When a new plan is invalid, the previous saved plan is retained. The complete invalid model response is written to the session's `last-invalid-plan.txt` for inspection. Network, API, timeout, malformed response, and state-write failures are reported without treating the request as successful. Requests are not retried automatically.
+## Build setup and repair
+
+`/build` prepares the project environment before verifying the direct changes. The model declares needed registry packages, and Sisu runs the appropriate package manager from the workspace. `/build --use-plan` and `/run` follow the saved milestones. `/run --preview` shows the plan and selected check without performing setup.
+
+- **Python** uses a project-local `.venv` and pip. Sisu reads supported requirements from `pyproject.toml`, `requirements.txt`, and `requirements-dev.txt`, and records packages it adds in `requirements-sisu.txt`. Python requirements can include numeric version constraints, such as `pydantic>=2,<3`. Use `--command "python3 -m pytest -q"` or set the workspace check to select pytest for direct Build. A saved plan that requests pytest can select it when the workspace uses the default Python starter check.
+- **Rust** uses Cargo for declared crates and dependency resolution.
+- **TypeScript** uses npm for project-local dependencies and resolves the local TypeScript compiler when installed.
+
+Starters include Git ignore rules for their local dependency directories. In an existing Git workspace, add `.venv/` or `node_modules/` to `.gitignore` so dependency files stay out of checkpoint diffs.
+
+Specify a workspace check with `--command` or `check_command` in `.sisu/config.toml` when it cannot be detected. The model's suggested check stays visible in the plan. Sisu executes the selected workspace verifier. Sisu validates registry package names and supported version constraints before dependency setup.
+
+Package managers maintain lockfiles. Build honors workspace `AGENTS.md` restrictions on setup writes. Some older starters list lockfiles under `Do Not Touch`. Remove the applicable restriction if you want Sisu to update it through the package manager.
+
+Build settings live in `.sisu/config.toml`.
+
+```toml
+[runner]
+allow_dependency_install = true
+
+[build]
+max_repair_attempts = 2
+```
+
+Set `allow_dependency_install = false` to disable automatic setup. A build that requests package additions will stop during setup with that setting. Direct Build hands a failed check to the AST repair engine with the original goal, diagnostic, source slice, relevant local API information, and recent failed edits with their outcomes. Set `[build] max_repair_attempts = 0` to stop at the first failed check. When repair is exhausted, Sisu keeps the applied files and verification output for inspection. Use `/repair [goal]` to address an existing failure directly or `/retry` to resume milestone execution.
+
+When a new plan is invalid, the previous saved plan is retained. The complete invalid model response is written to the session's `last-invalid-plan.txt` for inspection. Network, API, timeout, malformed response, and state-write failures are reported without treating the request as successful. Build repair applies to verifier failures.
 
 ## Session state and recovery
 
 ```text
 <workspace>/.sisu/
+├── config.toml                 # workspace checks and repair settings
 ├── config.json                 # optional workspace configuration
 ├── history.txt                 # interactive editor history
+├── workspace.lock              # OS advisory lock for workspace edits
 └── sessions/<id>/
     ├── session.json            # schema version 1; authoritative saved state
     ├── session.lock            # OS advisory lock held while session is open
@@ -165,7 +260,9 @@ When a new plan is invalid, the previous saved plan is retained. The complete in
 
 Session state includes workspace identity, mode, messages, plan, selected context paths, timestamps in Unix milliseconds, last operation status, and last error. IDs are validated before loading; workspace ownership, schema version, and saved plans are checked on resume. Session-state and lock leaves must be regular files; existing or dangling symlinks and special files are rejected. State is saved through a same-directory temporary file, file synchronization, and atomic rename; directory synchronization is also used on Unix. A second Sisu process cannot open the same session for writing. The operating system releases the lock when its handle closes or the process dies; the lock file's presence alone does not mean a session is busy.
 
-Session operation statuses are `idle`, `chat`, `plan`, `planned`, `cancelled`, `failed`, and `interrupted`. A session found in `chat` or `plan` on resume is marked `interrupted`; no partial assistant response is accepted. Successful planning means a plan was saved, not that its milestones were completed. The model retains milestone status types for future execution, including `Generated`, but the CLI never verifies completion.
+Session operation statuses include `idle`, `chat`, `plan`, `planned`, `build`, `built`, `cancelled`, `failed`, `interrupted`, and `restored`. A session found in `chat`, `plan`, or `build` on resume is marked `interrupted`. Milestone transitions, proposed and applied files, and recent build checks are written as the build proceeds. On reopen, Sisu checks pending edits against the files on disk and retains completed milestones. Saved `project` mode sessions open in Plan.
+
+Build, repair, and checkpoint restore take an advisory workspace lock to serialize Sisu edits across sessions. A lock file may remain after exit. The operating system releases the lock as the process exits.
 
 The event journal uses the same typed events as terminal/JSON rendering. It is an append-only diagnostic record, not a transactional replay mechanism; the saved session snapshot remains authoritative. Journal write failures are surfaced. It may contain streamed text and full responses. State is stored as plaintext. This repository ignores `.sisu/sessions/` and `.sisu/history.txt`, while `.sisu/config.json` may be committed as shared project configuration. When using Sisu in another workspace, add equivalent ignore rules there for local sessions and history.
 
@@ -174,22 +271,29 @@ The standalone core `persist_plan` API still writes `milestones.json` atomically
 ## Internal flow and checks
 
 ```text
-shell arguments / interactive slash command
+shell arguments / TUI request channel
     → shared Command enum (Clap)
     → App dispatch + current SessionHandle
     → context construction + approximate input guard
     → Ollama ModelClient (deadline; caller-controlled cancellation)
     → streamed chat / complete structured plan + validation
     → atomic session save
-    → typed events → terminal or NDJSON + session journal
+    → typed events → Ratatui, text, or NDJSON + session journal
 ```
 
-`commands.rs` owns the command catalog and argument tokenizer. `input.rs` owns editing and draft parsing. `app.rs` coordinates state and operations. `config.rs` resolves settings; `session.rs` owns snapshots and locks; `display.rs` renders events. Core transport and plan validation remain independent of terminal formatting.
+`commands.rs` owns the command catalog and argument tokenizer. `input.rs` owns editing and draft parsing. `tui.rs` draws the interface and sends requests to a Tokio worker. `app.rs` coordinates state and operations. `config.rs` resolves settings, `session.rs` owns snapshots and locks, and `display.rs` routes events to the TUI or one-shot output. Workspace repair events come from `SisuEngine` and `RigRuntime` in core.
 
 ```sh
 cargo fmt --all -- --check
-cargo test --workspace
+cargo test --workspace --locked
+cargo test -p sisu-cli --test flow --locked
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Tests cover shared shell/slash parsing, pasted/fenced input, configuration precedence, session locking/recovery validation, explicit context bounds, dependency graph validation, persistence, provider errors/timeouts, and streamed response handling. Real-binary tests use local mock HTTP servers to check piped input, history continuation, invalid-plan recovery, disabled execution, and Unix SIGINT cancellation; a live model is not required. The provider is currently Ollama only. Full-duplex input, automatic retries, exact tokenizer accounting, cloud providers, workspace snapshots, code application, verification, and isolation remain future work.
+Real-binary tests use temporary workspaces and local mock HTTP servers. Run `flow` to exercise the CLI lifecycle without pulling a model. For a live smoke test, create each template, run `sisu check` once with its language tools installed, then plan and run a small change with Ollama. In the TUI, reopen a session that stopped at a failed check, inspect its logs and changes, and use `/retry`. Preview the resulting edits with `/restore` before applying an undo. The live Ollama tests are opt-in.
+
+This focused end-to-end test uses an offline Python wheel and exercises `.venv` setup, a real failed test, and automatic repair.
+
+```sh
+cargo test -p sisu-cli --test flow --locked build_prepares_python_dependencies_and_repairs_a_failed_check
+```

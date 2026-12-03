@@ -2,7 +2,7 @@
 name = "sisu-cli"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.97.1"
 
 [[bin]]
 name = "sisu"
@@ -11,6 +11,8 @@ path = "src/main.rs"
 [dependencies]
 sisu-core = { path = "../sisu-core" }
 clap = { version = "4", features = ["derive"] }
+crossterm = { version = "0.28.1", features = ["event-stream"] }
+ratatui = { version = "0.29", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 reedline = "0.43"
 reqwest = { version = "0.13", features = ["json", "stream"] }
 tokio = { version = "1", features = ["full"] }

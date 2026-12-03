@@ -1,6 +1,7 @@
 use crate::llm::ModelMessage;
 use serde::{Deserialize, Serialize};
-use sisu_core::ProjectPlan;
+use sisu_core::{CheckResult, ProjectPlan, TaskStatus};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -17,14 +18,17 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 pub enum Mode {
     #[default]
     Chat,
-    Project,
+    #[serde(alias = "project")]
+    Plan,
+    Build,
 }
 
 impl fmt::Display for Mode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Chat => "chat",
-            Self::Project => "project",
+            Self::Plan => "plan",
+            Self::Build => "build",
         })
     }
 }
@@ -34,8 +38,9 @@ impl FromStr for Mode {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "chat" | "general" => Ok(Self::Chat),
-            "project" => Ok(Self::Project),
-            _ => Err("Mode must be chat or project.".into()),
+            "plan" | "project" => Ok(Self::Plan),
+            "build" => Ok(Self::Build),
+            _ => Err("Mode must be chat, plan, or build.".into()),
         }
     }
 }
@@ -49,11 +54,117 @@ pub struct Session {
     pub mode: Mode,
     pub messages: Vec<ModelMessage>,
     pub plan: Option<ProjectPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<SavedBuild>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_build: Option<SavedBuild>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub last_build_direct: bool,
     pub context_files: Vec<PathBuf>,
     pub created_at: u64,
     pub updated_at: u64,
     pub last_status: String,
     pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SavedBuild {
+    pub command: String,
+    pub checkpoint: Option<String>,
+    pub milestone: Option<String>,
+    pub changes: BTreeMap<PathBuf, SavedChange>,
+    pub pending: BTreeMap<PathBuf, SavedChange>,
+    pub checks: Vec<SavedCheck>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedChange {
+    pub before: Option<String>,
+    pub after: String,
+    #[serde(default)]
+    pub intervening_edit: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub setup: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedCheck {
+    pub milestone: Option<String>,
+    pub result: CheckResult,
+}
+
+impl Session {
+    pub fn latest_build(&self) -> Option<&SavedBuild> {
+        if self.last_build_direct {
+            self.direct_build.as_ref()
+        } else {
+            self.build.as_ref()
+        }
+    }
+
+    pub fn latest_build_slot(&mut self) -> &mut Option<SavedBuild> {
+        if self.last_build_direct {
+            &mut self.direct_build
+        } else {
+            &mut self.build
+        }
+    }
+
+    pub fn accept_build_file(&mut self, path: &Path) {
+        let slot = if self.last_build_direct {
+            &mut self.direct_build
+        } else {
+            &mut self.build
+        };
+        let Some(build) = slot else { return };
+        let Some(change) = build.pending.remove(path) else {
+            return;
+        };
+        let path_text = path.to_string_lossy();
+        if !self.last_build_direct
+            && !change.setup
+            && let Some(milestone) = self.plan.as_mut().and_then(|plan| {
+                plan.milestones
+                    .iter_mut()
+                    .find(|milestone| build.milestone.as_ref() == Some(&milestone.id))
+            })
+            && !milestone.artifacts.iter().any(|entry| entry == &path_text)
+        {
+            milestone.artifacts.push(path_text.into_owned());
+        }
+        build
+            .changes
+            .entry(path.to_owned())
+            .and_modify(|previous| {
+                previous.intervening_edit |= change.before.as_deref() != Some(&previous.after);
+                previous.after.clone_from(&change.after);
+            })
+            .or_insert(change);
+    }
+
+    pub fn interrupt_build(&mut self, message: &str) {
+        if self.last_build_direct {
+            return;
+        }
+        if let Some(plan) = &mut self.plan {
+            for milestone in &mut plan.milestones {
+                if milestone.status == TaskStatus::InProgress {
+                    milestone.status = if milestone.artifacts.is_empty() {
+                        TaskStatus::Pending
+                    } else {
+                        TaskStatus::Generated
+                    };
+                    milestone.last_error = Some(message.into());
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -145,6 +256,10 @@ impl SessionStore {
                 mode,
                 messages: Vec::new(),
                 plan: None,
+                plan_goal: None,
+                build: None,
+                direct_build: None,
+                last_build_direct: false,
                 context_files: Vec::new(),
                 created_at: timestamp,
                 updated_at: timestamp,
@@ -360,10 +475,51 @@ mod tests {
     }
 
     #[test]
+    fn legacy_project_mode_loads_as_plan() {
+        assert_eq!(
+            serde_json::from_str::<Mode>(r#""project""#).unwrap(),
+            Mode::Plan
+        );
+        assert_eq!(serde_json::to_string(&Mode::Plan).unwrap(), r#""plan""#);
+        assert_eq!("build".parse::<Mode>().unwrap(), Mode::Build);
+        assert_eq!(Mode::default(), Mode::Chat);
+    }
+
+    #[test]
+    fn a_later_attempt_keeps_evidence_of_an_intervening_edit() {
+        let workspace = fixture();
+        let mut handle = SessionStore::new(&workspace).create(Mode::Build).unwrap();
+        let path = PathBuf::from("src/lib.rs");
+        for (before, after) in [("starter", "first build"), ("user edit", "retried build")] {
+            handle
+                .session
+                .build
+                .get_or_insert_with(SavedBuild::default)
+                .pending
+                .insert(
+                    path.clone(),
+                    SavedChange {
+                        before: Some(before.into()),
+                        after: after.into(),
+                        intervening_edit: false,
+                        setup: false,
+                    },
+                );
+            handle.session.accept_build_file(&path);
+        }
+        let saved = &handle.session.build.as_ref().unwrap().changes[&path];
+        assert_eq!(saved.before.as_deref(), Some("starter"));
+        assert_eq!(saved.after, "retried build");
+        assert!(saved.intervening_edit);
+        drop(handle);
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[test]
     fn roundtrip_and_lock_release() {
         let workspace = fixture();
         let store = SessionStore::new(&workspace);
-        let mut handle = store.create(Mode::Project).unwrap();
+        let mut handle = store.create(Mode::Plan).unwrap();
         let id = handle.session.id.clone();
         handle.session.last_status = "cancelled".into();
         handle
@@ -379,7 +535,7 @@ mod tests {
             restored.session.context_files,
             vec![PathBuf::from("src/main.rs")]
         );
-        assert_eq!(restored.session.mode, Mode::Project);
+        assert_eq!(restored.session.mode, Mode::Plan);
         drop(restored);
         fs::remove_dir_all(workspace).unwrap();
     }

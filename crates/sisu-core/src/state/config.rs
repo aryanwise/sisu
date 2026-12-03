@@ -16,6 +16,9 @@ pub struct SisuConfig {
     pub check_command: Option<String>,
     /// Maximum total repair loop attempts before halting.
     pub max_repair_attempts: usize,
+    /// Number of automatic retries per failing Build milestone after its first failed check.
+    #[serde(default = "default_build_repair_attempts")]
+    pub max_build_repair_attempts: usize,
     /// Identical error-hash threshold before aborting with `LoopDetected`.
     pub max_identical_errors: usize,
     /// Token budget enforced by `packer::PacketBuilder`.
@@ -35,6 +38,7 @@ impl Default for SisuConfig {
             planner_model: "ollama/qwen2.5-coder:7b".into(),
             check_command: None,
             max_repair_attempts: 5,
+            max_build_repair_attempts: default_build_repair_attempts(),
             max_identical_errors: 2,
             token_budget: 3200,
             allow_dependency_install: true,
@@ -85,7 +89,10 @@ impl SisuConfig {
              [repair]\n\
              max_repair_attempts = {}\n\
              max_identical_errors = {}\n\
-             token_budget = {}\n",
+             token_budget = {}\n\
+             \n\
+             [build]\n\
+             max_repair_attempts = {}\n",
             escape_toml(&self.model),
             escape_toml(&self.planner_model),
             self.allow_dependency_install,
@@ -94,11 +101,12 @@ impl SisuConfig {
             self.max_repair_attempts,
             self.max_identical_errors,
             self.token_budget,
+            self.max_build_repair_attempts,
         )
     }
 
     /// Parses `.sisu/config.toml` content into `SisuConfig`.
-    /// Supports `[model]`, `[runner]`, and `[repair]` sections as well as top-level keys.
+    /// Supports `[model]`, `[runner]`, `[repair]`, and `[build]` sections.
     pub fn from_toml_str(input: &str) -> Result<Self, StateError> {
         let mut cfg = Self::default();
         let mut section = String::new();
@@ -143,6 +151,9 @@ impl SisuConfig {
                 ("" | "repair", "max_repair_attempts") => {
                     cfg.max_repair_attempts = parse_toml_usize(val, line_no)?;
                 }
+                ("build", "max_repair_attempts") => {
+                    cfg.max_build_repair_attempts = parse_toml_usize(val, line_no)?;
+                }
                 ("" | "repair", "max_identical_errors") => {
                     cfg.max_identical_errors = parse_toml_usize(val, line_no)?;
                 }
@@ -176,6 +187,10 @@ impl SisuConfig {
 
         Ok(cfg)
     }
+}
+
+fn default_build_repair_attempts() -> usize {
+    2
 }
 
 /// Auto-detects a sensible default check command from standard manifest files in `workspace`.
@@ -295,6 +310,7 @@ mod tests {
             planner_model: "ollama/qwen2.5-coder:14b".into(),
             check_command: Some("cargo check --workspace".into()),
             max_repair_attempts: 4,
+            max_build_repair_attempts: 0,
             max_identical_errors: 2,
             token_budget: 2800,
             allow_dependency_install: false,

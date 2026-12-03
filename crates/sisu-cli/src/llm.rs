@@ -6,6 +6,7 @@ use std::{error::Error, fmt, time::Duration};
 use reqwest::{Client, Response, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sisu_core::TokenUsage;
 use tokio::{sync::mpsc, time::timeout};
 use tokio_stream::StreamExt;
 
@@ -45,6 +46,11 @@ pub enum MessageRole {
 pub struct ModelMessage {
     pub role: MessageRole,
     pub content: String,
+}
+
+pub struct ModelResponse {
+    pub text: String,
+    pub usage: Option<TokenUsage>,
 }
 
 const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
@@ -179,7 +185,7 @@ impl ModelClient {
         model: &str,
         messages: Vec<ModelMessage>,
         config: LlmConfig,
-    ) -> Result<String, LlmError> {
+    ) -> Result<ModelResponse, LlmError> {
         if messages.is_empty() {
             return Err(LlmError::InvalidConfig(
                 "chat requires at least one message".into(),
@@ -197,11 +203,15 @@ impl ModelClient {
                     "chat ended without a completion marker".into(),
                 ));
             }
-            value
+            let text = value
                 .pointer("/message/content")
                 .and_then(Value::as_str)
                 .map(str::to_owned)
-                .ok_or_else(|| LlmError::InvalidResponse("missing assistant message".into()))
+                .ok_or_else(|| LlmError::InvalidResponse("missing assistant message".into()))?;
+            Ok(ModelResponse {
+                text,
+                usage: token_usage(&value),
+            })
         })
         .await
         .map_err(|_| LlmError::Timeout(self.timeout))?
@@ -215,7 +225,7 @@ impl ModelClient {
         messages: Vec<ModelMessage>,
         config: LlmConfig,
         tx: mpsc::Sender<String>,
-    ) -> Result<String, LlmError> {
+    ) -> Result<ModelResponse, LlmError> {
         if messages.is_empty() {
             return Err(LlmError::InvalidConfig(
                 "chat requires at least one message".into(),
@@ -239,13 +249,13 @@ impl ModelClient {
                 buffer.extend_from_slice(&chunk);
                 while let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
                     let line: Vec<u8> = buffer.drain(..=end).collect();
-                    if stream_record(&line, &mut output, &tx).await? {
-                        return Ok(output);
+                    if let Some(response) = stream_record(&line, &mut output, &tx).await? {
+                        return Ok(response);
                     }
                 }
             }
-            if !buffer.is_empty() && stream_record(&buffer, &mut output, &tx).await? {
-                return Ok(output);
+            if let Some(response) = stream_record(&buffer, &mut output, &tx).await? {
+                return Ok(response);
             }
             Err(LlmError::InvalidResponse(
                 "stream ended before the final completion marker; partial output was not accepted"
@@ -305,6 +315,13 @@ fn reject_api_error(value: &Value) -> Result<(), LlmError> {
     Ok(())
 }
 
+fn token_usage(value: &Value) -> Option<TokenUsage> {
+    Some(TokenUsage {
+        prompt_tokens: value.get("prompt_eval_count")?.as_u64()?,
+        completion_tokens: value.get("eval_count")?.as_u64()?,
+    })
+}
+
 async fn read_limited(response: Response) -> Result<Vec<u8>, LlmError> {
     let mut stream = response.bytes_stream();
     let mut body = Vec::new();
@@ -322,9 +339,9 @@ async fn stream_record(
     line: &[u8],
     output: &mut String,
     tx: &mpsc::Sender<String>,
-) -> Result<bool, LlmError> {
+) -> Result<Option<ModelResponse>, LlmError> {
     if line.iter().all(u8::is_ascii_whitespace) {
-        return Ok(false);
+        return Ok(None);
     }
     let value: Value =
         serde_json::from_slice(line).map_err(|e| LlmError::InvalidResponse(e.to_string()))?;
@@ -341,5 +358,10 @@ async fn stream_record(
             .await
             .map_err(|_| LlmError::Cancelled)?;
     }
-    Ok(value.get("done").and_then(Value::as_bool) == Some(true))
+    Ok(
+        (value.get("done").and_then(Value::as_bool) == Some(true)).then(|| ModelResponse {
+            text: std::mem::take(output),
+            usage: token_usage(&value),
+        }),
+    )
 }

@@ -1,68 +1,383 @@
-//! Terminal editing and literal-safe multiline prompt collection.
-use std::{
-    fs,
-    io::{self, IsTerminal},
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-};
+//! Prompt editing and persistent input history for the terminal UI.
+use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path, PathBuf};
 
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
 use reedline::{
-    ColumnarMenu, Completer, DefaultPrompt, DefaultPromptSegment, EditCommand, Emacs,
-    FileBackedHistory, KeyCode, KeyModifiers, MenuBuilder, Reedline, ReedlineEvent, ReedlineMenu,
-    Signal, Span, Suggestion, default_emacs_keybindings,
+    FileBackedHistory, History, HistoryItem, HistoryItemId, LineBuffer, SearchDirection,
+    SearchFilter, SearchQuery,
 };
 
-use crate::commands::{Command, command_completions, parse_slash};
+use crate::commands::{Command, command_completions, parse_slash, split_words};
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum EditorOutcome {
-    Send(String),
-    Command(Command),
-    Cancel,
-    Exit,
+pub enum Submission {
+    Prompt(String),
+    Command { command: Command, line: String },
+    Logs,
+    Changes,
 }
 
 #[derive(Default)]
-struct CompletionState {
-    words: Vec<String>,
-    workspace: PathBuf,
+struct Draft {
+    text: LineBuffer,
+    pasted_prefix: bool,
+    contains_paste: bool,
+    standalone_paste: bool,
 }
 
-struct CommandCompleter(Arc<Mutex<CompletionState>>);
+struct HistoryBrowse {
+    original: Draft,
+    position: HistoryItemId,
+}
 
-impl Completer for CommandCompleter {
-    fn complete(&mut self, line: &str, pos: usize) -> Vec<Suggestion> {
-        let Some(prefix) = line.get(..pos) else {
-            return Vec::new();
-        };
-        let Ok(state) = self.0.lock() else {
-            return Vec::new();
-        };
-        let mut suggestions: Vec<_> = state
-            .words
-            .iter()
-            .filter(|word| word.starts_with(prefix))
-            .map(|word| Suggestion {
-                value: word.clone(),
-                span: Span::new(0, pos),
-                append_whitespace: true,
-                ..Suggestion::default()
-            })
-            .collect();
-        if let Some(path_prefix) = prefix.strip_prefix("/context add ") {
-            suggestions.extend(path_completions(&state.workspace, path_prefix, pos));
+pub struct Editor {
+    draft: Draft,
+    workspace: PathBuf,
+    history: FileBackedHistory,
+    history_browse: Option<HistoryBrowse>,
+    completions: VecDeque<String>,
+}
+
+impl Editor {
+    pub fn new(history_path: PathBuf, workspace: PathBuf) -> Result<Self, String> {
+        let history = FileBackedHistory::with_file(1000, history_path)
+            .map_err(|error| format!("Cannot open input history: {error}"))?;
+        Ok(Self::with_history(history, workspace))
+    }
+
+    fn with_history(history: FileBackedHistory, workspace: PathBuf) -> Self {
+        Self {
+            draft: Draft::default(),
+            workspace,
+            history,
+            history_browse: None,
+            completions: VecDeque::new(),
         }
-        suggestions.sort_by(|a, b| a.value.cmp(&b.value));
-        suggestions.dedup_by(|a, b| a.value == b.value);
-        suggestions
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.draft.text.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.draft = Draft::default();
+        self.history_browse = None;
+        self.completions.clear();
+    }
+
+    pub fn prefill(&mut self, command: &str) {
+        self.clear();
+        self.draft.text.set_buffer(command.to_owned());
+    }
+
+    pub fn handle_key(
+        &mut self,
+        key: KeyEvent,
+        completions: &[String],
+    ) -> Result<Option<Submission>, String> {
+        if key.kind == KeyEventKind::Release {
+            return Ok(None);
+        }
+        if key.code != KeyCode::Tab {
+            self.completions.clear();
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let text = &mut self.draft.text;
+        match key.code {
+            KeyCode::Enter if shift || alt => text.insert_str("\n"),
+            KeyCode::Enter if key.kind == KeyEventKind::Press => return self.submit(),
+            KeyCode::Up if ctrl => self.browse_history(true)?,
+            KeyCode::Down if ctrl => self.browse_history(false)?,
+            KeyCode::Up if shift => text.move_line_up(),
+            KeyCode::Down if shift => text.move_line_down(),
+            KeyCode::Left if ctrl || alt => text.move_word_left(),
+            KeyCode::Right if ctrl || alt => text.move_word_right(),
+            KeyCode::Left => text.move_left(),
+            KeyCode::Right => text.move_right(),
+            KeyCode::Home if ctrl => text.move_to_start(),
+            KeyCode::End if ctrl => text.move_to_end(),
+            KeyCode::Home => text.move_to_line_start(),
+            KeyCode::End => text.move_to_line_end(),
+            KeyCode::Backspace if ctrl || alt => text.delete_word_left(),
+            KeyCode::Backspace => text.delete_left_grapheme(),
+            KeyCode::Delete => text.delete_right_grapheme(),
+            KeyCode::Tab => self.complete(completions),
+            KeyCode::Char(ch) if !ctrl && !alt && !ch.is_control() => text.insert_char(ch),
+            _ => {}
+        }
+        if self.is_empty() {
+            self.draft.pasted_prefix = false;
+            self.draft.contains_paste = false;
+            self.draft.standalone_paste = false;
+        }
+        Ok(None)
+    }
+
+    pub fn paste(&mut self, text: String) {
+        if !text.is_empty() {
+            self.completions.clear();
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            let line = text.strip_suffix('\n').unwrap_or(&text);
+            // A copied command can carry a final clipboard newline. A later Enter
+            // still submits it, while multiline pastes remain literal drafts.
+            self.draft.standalone_paste = self.is_empty() && !line.contains('\n');
+            let insertion = if self.draft.standalone_paste && line.starts_with('/') {
+                line
+            } else {
+                self.draft.pasted_prefix |= self.draft.text.insertion_point() == 0;
+                &text
+            };
+            self.draft.contains_paste = true;
+            self.draft.text.insert_str(insertion);
+        }
+    }
+
+    fn submit(&mut self) -> Result<Option<Submission>, String> {
+        let text = self.draft.text.get_buffer();
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let submission = if self.draft.standalone_paste
+            && let Some(path) = pasted_workspace(&self.workspace, text)
+        {
+            let argument = path.to_string_lossy();
+            let separator = if argument.starts_with('-') { " --" } else { "" };
+            let line = format!("/open{separator} {}", quote_path(&argument));
+            Submission::Command {
+                command: Command::Open { path },
+                line,
+            }
+        } else if !self.draft.pasted_prefix
+            && !text.contains('\n')
+            && text.starts_with('/')
+            && !text.starts_with("//")
+        {
+            match text.trim_end() {
+                "/send" => return Err("Enter a prompt before submitting it.".into()),
+                "/logs" => Submission::Logs,
+                "/changes" => Submission::Changes,
+                line => Submission::Command {
+                    command: parse_slash(line)?,
+                    line: line.to_owned(),
+                },
+            }
+        } else {
+            let mut prompt = text;
+            if !self.draft.contains_paste
+                && let Some((body, last_line)) = text.rsplit_once('\n')
+                && last_line.trim_end() == "/send"
+                && !inside_fence(body)
+            {
+                if body.trim().is_empty() {
+                    return Err("Enter a prompt before submitting it.".into());
+                }
+                prompt = body;
+            }
+            if !self.draft.pasted_prefix && prompt.starts_with("//") {
+                prompt = &prompt[1..];
+            }
+            Submission::Prompt(prompt.to_owned())
+        };
+        let history_entry = match &submission {
+            Submission::Prompt(prompt) if prompt.starts_with('/') && !prompt.contains('\n') => {
+                format!("/{prompt}")
+            }
+            Submission::Prompt(prompt) => prompt.clone(),
+            Submission::Command { line, .. } => line.clone(),
+            Submission::Logs | Submission::Changes => text.to_owned(),
+        };
+        self.history
+            .save(HistoryItem::from_command_line(history_entry))
+            .map_err(|error| format!("Cannot record input history: {error}"))?;
+        self.clear();
+        Ok(Some(submission))
+    }
+
+    fn browse_history(&mut self, backwards: bool) -> Result<(), String> {
+        if !backwards && self.history_browse.is_none() {
+            return Ok(());
+        }
+        let mut query = SearchQuery::last_with_search(SearchFilter::anything(None));
+        query.start_id = self.history_browse.as_ref().map(|browse| browse.position);
+        if !backwards {
+            query.direction = SearchDirection::Forward;
+        }
+        let mut matches = self
+            .history
+            .search(query)
+            .map_err(|error| format!("Cannot read input history: {error}"))?;
+        let Some(HistoryItem {
+            id: Some(position),
+            command_line: entry,
+            ..
+        }) = matches.pop()
+        else {
+            if !backwards && let Some(browse) = self.history_browse.take() {
+                self.draft = browse.original;
+            }
+            return Ok(());
+        };
+        let multiline = entry.contains('\n');
+        let mut draft = Draft {
+            pasted_prefix: multiline,
+            contains_paste: multiline,
+            ..Draft::default()
+        };
+        draft.text.set_buffer(entry);
+        if let Some(browse) = &mut self.history_browse {
+            browse.position = position;
+            self.draft = draft;
+        } else {
+            self.history_browse = Some(HistoryBrowse {
+                original: std::mem::replace(&mut self.draft, draft),
+                position,
+            });
+        }
+        Ok(())
+    }
+
+    fn complete(&mut self, extra: &[String]) {
+        let input = self.draft.text.get_buffer();
+        if !input.starts_with('/')
+            || self.draft.pasted_prefix
+            || self.draft.text.insertion_point() != input.len()
+            || input.contains('\n')
+        {
+            return;
+        }
+        if self.completions.is_empty() {
+            let mut candidates: Vec<_> = command_completions()
+                .into_iter()
+                .chain(["/logs".into(), "/changes".into()])
+                .chain(extra.iter().cloned())
+                .filter(|candidate| candidate.starts_with(input))
+                .collect();
+            if let Some(path_prefix) = input.strip_prefix("/context add ") {
+                candidates.extend(path_completions(&self.workspace, path_prefix));
+            }
+            candidates.sort();
+            candidates.dedup();
+            self.completions = candidates.into();
+        }
+        if let Some(next) = self.completions.pop_front() {
+            self.draft.text.set_buffer(next.clone());
+            self.completions.push_back(next);
+        }
+    }
+
+    pub fn rows(&self) -> u16 {
+        (self.draft.text.get_buffer().split('\n').take(4).count()) as u16
+    }
+
+    pub fn render(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        active: bool,
+        accent: Style,
+        muted: Style,
+        placeholder: &str,
+    ) {
+        if area.is_empty() {
+            return;
+        }
+        let marker = if active { accent } else { muted };
+        frame.render_widget(Line::styled("›", marker), Rect::new(area.x, area.y, 1, 1));
+        if area.width < 3 {
+            return;
+        }
+        let inner = Rect::new(area.x + 2, area.y, area.width - 2, area.height);
+        if self.is_empty() {
+            frame.render_widget(Line::styled(placeholder, muted), inner);
+            if active {
+                frame.set_cursor_position((inner.x, inner.y));
+            }
+            return;
+        }
+
+        let text = self.draft.text.get_buffer();
+        let before_cursor = &text[..self.draft.text.insertion_point()];
+        let (_, prefix) = before_cursor
+            .rsplit_once('\n')
+            .unwrap_or(("", before_cursor));
+        let column = Line::raw(render_text(prefix)).width();
+        let row = self.draft.text.line();
+        let top = row.saturating_sub(usize::from(inner.height - 1));
+        let left = column.saturating_sub(usize::from(inner.width - 1));
+        let visible: Vec<_> = text
+            .split('\n')
+            .skip(top)
+            .take(usize::from(inner.height))
+            .map(|line| Line::raw(pan_left(render_text(line), left)))
+            .collect();
+        frame.render_widget(Paragraph::new(visible), inner);
+        if active {
+            frame.set_cursor_position((
+                inner.x + (column - left) as u16,
+                inner.y + (row - top) as u16,
+            ));
+        }
     }
 }
 
-fn shell_quote(path: &str) -> String {
+fn pasted_workspace(workspace: &Path, input: &str) -> Option<PathBuf> {
+    let input = input.strip_suffix('\n').unwrap_or(input);
+    let text = input.trim();
+    if input.contains(['\n', '\0']) || text.starts_with("//") {
+        return None;
+    }
+    let first = text.split_whitespace().next()?;
+    if first.starts_with('/')
+        && (matches!(first, "/logs" | "/changes" | "/cd")
+            || command_completions().iter().any(|command| command == first))
+    {
+        return None;
+    }
+
+    if workspace.join(input).is_dir() {
+        return Some(input.into());
+    }
+    let literal = match text.as_bytes() {
+        [quote @ (b'\'' | b'"'), .., end] if quote == end => &text[1..text.len() - 1],
+        _ => text,
+    };
+    if literal != input && !literal.is_empty() && workspace.join(literal).is_dir() {
+        return Some(literal.into());
+    }
+    let words = split_words(text).ok();
+    let path = match words.as_deref() {
+        Some([word]) if !word.is_empty() => word.as_str(),
+        _ => text,
+    };
+    // Let clearly rooted paths reach the worker even when they are missing.
+    // A one-word unknown slash command still gets the command parser's error.
+    if path.starts_with("./")
+        || path.starts_with("../")
+        || path.starts_with("~/")
+        || (Path::new(path).is_absolute()
+            && (!path.starts_with('/') || path.trim_start_matches('/').contains('/')))
+        || workspace.join(path).is_dir()
+    {
+        Some(path.into())
+    } else {
+        None
+    }
+}
+
+fn quote_path(path: &str) -> String {
     format!("'{}'", path.replace('\'', "'\\''"))
 }
 
-fn path_completions(workspace: &Path, typed: &str, pos: usize) -> Vec<Suggestion> {
+fn path_completions(workspace: &Path, typed: &str) -> Vec<String> {
     let typed = typed.trim_matches(['\'', '"']);
     let requested = Path::new(typed);
     let (parent, partial) = if typed.ends_with('/') || typed.is_empty() {
@@ -90,266 +405,270 @@ fn path_completions(workspace: &Path, typed: &str, pos: usize) -> Vec<Suggestion
                 return None;
             }
             let mut path = parent.join(name).to_string_lossy().into_owned();
-            let directory = entry.file_type().ok()?.is_dir();
-            if directory {
-                path.push('/')
+            if entry.file_type().ok()?.is_dir() {
+                path.push('/');
             }
-            Some(Suggestion {
-                value: format!("/context add {}", shell_quote(&path)),
-                span: Span::new(0, pos),
-                append_whitespace: !directory,
-                ..Suggestion::default()
-            })
+            Some(format!("/context add {}", quote_path(&path)))
         })
         .take(100)
         .collect()
 }
 
-pub struct Editor {
-    terminal: Option<Reedline>,
-    completions: Arc<Mutex<CompletionState>>,
+fn render_text(text: &str) -> String {
+    let mut rendered = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch == '\t' {
+            rendered.push_str("    ");
+        } else if !ch.is_control() {
+            rendered.push(ch);
+        }
+    }
+    rendered
 }
 
-impl Editor {
-    pub fn new(history_path: PathBuf) -> Result<Self, String> {
-        let completions = Arc::new(Mutex::new(CompletionState {
-            words: command_completions(),
-            workspace: std::env::current_dir().map_err(|e| e.to_string())?,
-        }));
-        let terminal = if io::stdin().is_terminal() && io::stdout().is_terminal() {
-            if let Some(parent) = history_path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Cannot create input history directory: {e}"))?;
-            }
-            let history = FileBackedHistory::with_file(1000, history_path)
-                .map_err(|e| format!("Cannot open input history: {e}"))?;
-            let mut bindings = default_emacs_keybindings();
-            bindings.add_binding(
-                KeyModifiers::NONE,
-                KeyCode::Tab,
-                ReedlineEvent::UntilFound(vec![
-                    ReedlineEvent::Menu("completion_menu".into()),
-                    ReedlineEvent::MenuNext,
-                ]),
-            );
-            bindings.add_binding(
-                KeyModifiers::ALT,
-                KeyCode::Enter,
-                ReedlineEvent::Edit(vec![EditCommand::InsertNewline]),
-            );
-            Some(
-                Reedline::create()
-                    .with_history(Box::new(history))
-                    .with_completer(Box::new(CommandCompleter(completions.clone())))
-                    .with_menu(ReedlineMenu::EngineCompleter(Box::new(
-                        ColumnarMenu::default().with_name("completion_menu"),
-                    )))
-                    .with_edit_mode(Box::new(Emacs::new(bindings)))
-                    .with_ansi_colors(false)
-                    .use_bracketed_paste(true),
-            )
-        } else {
-            None
-        };
-        Ok(Self {
-            terminal,
-            completions,
-        })
+fn pan_left(text: String, mut columns: usize) -> String {
+    if columns == 0 {
+        return text;
     }
-
-    /// Add runtime candidates such as `/resume <id>` and `/model <installed-model>`.
-    pub fn update_completions(&mut self, extra: Vec<String>) {
-        if let Ok(mut state) = self.completions.lock() {
-            state.words = command_completions();
-            state.words.extend(extra);
-            state.words.sort();
-            state.words.dedup();
+    let mut start = 0;
+    for grapheme in Span::raw(text.as_str()).styled_graphemes(Style::default()) {
+        let width = Span::raw(grapheme.symbol).width();
+        start += grapheme.symbol.len();
+        if width >= columns {
+            // Pad a partially clipped wide glyph so the cursor stays aligned with the text.
+            let mut visible = " ".repeat(width - columns);
+            visible.push_str(&text[start..]);
+            return visible;
         }
+        columns -= width;
     }
-
-    pub fn set_no_color(&mut self, no_color: bool) {
-        if let Some(editor) = self.terminal.take() {
-            self.terminal = Some(editor.with_ansi_colors(!no_color));
-        }
-    }
-
-    pub fn set_workspace(&mut self, workspace: PathBuf) {
-        if let Ok(mut state) = self.completions.lock() {
-            state.workspace = workspace;
-        }
-    }
-
-    /// Accumulate literal input until `/send`; slash commands use a dedicated line.
-    pub fn read(&mut self, prompt: &str) -> Result<EditorOutcome, String> {
-        let mut draft = Draft::default();
-        loop {
-            let signal = if let Some(editor) = &mut self.terminal {
-                let left = if draft.lines.is_empty() {
-                    prompt
-                } else {
-                    "… /send to submit"
-                };
-                let prompt = DefaultPrompt::new(
-                    DefaultPromptSegment::Basic(left.into()),
-                    DefaultPromptSegment::Empty,
-                );
-                let signal = editor
-                    .read_line(&prompt)
-                    .map_err(|e| format!("Terminal input failed: {e}"))?;
-                editor
-                    .sync_history()
-                    .map_err(|e| format!("Cannot save input history: {e}"))?;
-                signal
-            } else {
-                let mut line = String::new();
-                match io::stdin().read_line(&mut line) {
-                    Ok(0) => Signal::CtrlD,
-                    Ok(_) => Signal::Success(line.trim_end_matches(['\r', '\n']).to_string()),
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => Signal::CtrlC,
-                    Err(e) => return Err(format!("Input failed: {e}")),
-                }
-            };
-            match signal {
-                Signal::Success(line) => match draft.accept(line) {
-                    Ok(Some(outcome)) => return Ok(outcome),
-                    Ok(None) => {}
-                    Err(error) => eprintln!("{error}"),
-                },
-                Signal::CtrlC => return Ok(EditorOutcome::Cancel),
-                Signal::CtrlD => {
-                    if !draft.lines.is_empty() {
-                        eprintln!(
-                            "Discarded unsent input at EOF; the saved conversation is retained."
-                        );
-                    }
-                    return Ok(EditorOutcome::Exit);
-                }
-            }
-        }
-    }
+    String::new()
 }
 
-#[derive(Default)]
-struct Draft {
-    lines: Vec<String>,
-    fence: Option<char>,
-}
-
-impl Draft {
-    fn accept(&mut self, line: String) -> Result<Option<EditorOutcome>, String> {
-        // A bracketed multiline paste is always literal, including any slash-command lines.
-        let dedicated = !line.contains('\n') && self.fence.is_none() && line.starts_with('/');
-        if dedicated && line.starts_with("//") {
-            self.append(line[1..].to_string());
-            return Ok(None);
+fn inside_fence(text: &str) -> bool {
+    let mut fence = None;
+    for line in text.lines() {
+        let line = line.trim_start();
+        if let Some(marker @ (b'`' | b'~')) = line.as_bytes().first().copied() {
+            let width = line.bytes().take_while(|byte| *byte == marker).count();
+            if width < 3 {
+                continue;
+            }
+            if fence.is_some_and(|(open, minimum)| open == marker && width >= minimum)
+                && line[width..].trim().is_empty()
+            {
+                fence = None;
+            } else if fence.is_none() {
+                fence = Some((marker, width));
+            }
         }
-        if dedicated {
-            let trimmed = line.trim_end();
-            if trimmed == "/send" {
-                let prompt = self.lines.join("\n");
-                if prompt.trim().is_empty() {
-                    return Err("Prompt is empty. Enter text before /send.".into());
-                }
-                self.lines.clear();
-                return Ok(Some(EditorOutcome::Send(prompt)));
-            }
-            if trimmed == "/cancel" {
-                self.lines.clear();
-                self.fence = None;
-                return Ok(Some(EditorOutcome::Cancel));
-            }
-            let command = parse_slash(trimmed)?;
-            if !self.lines.is_empty() {
-                return Err("An input draft is pending. Use /send to submit it or /cancel to discard it before running a command.".into());
-            }
-            return Ok(Some(match command {
-                Command::Exit => EditorOutcome::Exit,
-                other => EditorOutcome::Command(other),
-            }));
-        }
-        self.append(line);
-        Ok(None)
     }
-
-    fn append(&mut self, text: String) {
-        for line in text.lines() {
-            let trimmed = line.trim_start();
-            for marker in ['`', '~'] {
-                if trimmed.starts_with(&marker.to_string().repeat(3)) {
-                    if self.fence == Some(marker) {
-                        self.fence = None
-                    } else if self.fence.is_none() {
-                        self.fence = Some(marker)
-                    }
-                    break;
-                }
-            }
-        }
-        self.lines.push(text);
-    }
+    fence.is_some()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn preserves_code_indentation_and_trailing_slash_words() {
-        let mut draft = Draft::default();
-        draft.accept("    print('hi')  ".into()).unwrap();
-        draft.accept("Explain /exit".into()).unwrap();
+    fn editor() -> Editor {
+        Editor::with_history(FileBackedHistory::new(8).unwrap(), PathBuf::new())
+    }
+
+    fn key(editor: &mut Editor, code: KeyCode) {
         assert_eq!(
-            draft.accept("/send".into()).unwrap(),
-            Some(EditorOutcome::Send(
-                "    print('hi')  \nExplain /exit".into()
+            editor
+                .handle_key(KeyEvent::new(code, KeyModifiers::NONE), &[])
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_single_pasted_slash_command_runs_on_enter() {
+        let mut editor = editor();
+        editor.draft.text.set_buffer("/status  ".into());
+        assert_eq!(
+            editor.submit().unwrap(),
+            Some(Submission::Command {
+                command: Command::Status,
+                line: "/status".into(),
+            })
+        );
+        for ending in ["", "\n", "\r\n"] {
+            let line = "/create python-demo --template python";
+            editor.paste(format!("{line}{ending}"));
+            assert_eq!(editor.draft.text.get_buffer(), line);
+            assert_eq!(
+                editor
+                    .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &[])
+                    .unwrap(),
+                Some(Submission::Command {
+                    command: Command::Create {
+                        path: "python-demo".into(),
+                        template: "python".into()
+                    },
+                    line: line.into(),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn pasted_project_paths_open_on_enter_and_can_be_recalled() {
+        let workspace = std::env::temp_dir().join(format!("sisu-paste-{}", std::process::id()));
+        let relative = PathBuf::from("my project");
+        let absolute = workspace.join(&relative);
+        let backslashes = PathBuf::from(r"some\project\directory");
+        fs::create_dir_all(&absolute).unwrap();
+        fs::create_dir_all(workspace.join(&backslashes)).unwrap();
+        fs::create_dir_all(workspace.join("-demo")).unwrap();
+        let mut editor =
+            Editor::with_history(FileBackedHistory::new(8).unwrap(), workspace.clone());
+
+        for (text, path) in [
+            ("my project\r\n".to_owned(), relative.clone()),
+            ("my\\ project".to_owned(), relative.clone()),
+            (absolute.display().to_string(), absolute.clone()),
+            (quote_path(&absolute.to_string_lossy()), absolute),
+            (format!("\"{}\"", backslashes.display()), backslashes),
+            ("~/another project".to_owned(), "~/another project".into()),
+        ] {
+            editor.paste(text);
+            let line = format!("/open {}", quote_path(&path.to_string_lossy()));
+            let expected = Some(Submission::Command {
+                command: Command::Open { path },
+                line,
+            });
+            assert_eq!(
+                editor
+                    .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &[])
+                    .unwrap(),
+                expected
+            );
+            editor.browse_history(true).unwrap();
+            assert_eq!(editor.submit().unwrap(), expected);
+        }
+
+        editor.paste("-demo".into());
+        let expected = Some(Submission::Command {
+            command: Command::Open {
+                path: "-demo".into(),
+            },
+            line: "/open -- '-demo'".into(),
+        });
+        assert_eq!(editor.submit().unwrap(), expected);
+        editor.browse_history(true).unwrap();
+        assert_eq!(editor.submit().unwrap(), expected);
+
+        editor.paste("/sttus".into());
+        assert!(
+            editor
+                .submit()
+                .unwrap_err()
+                .contains("unrecognized subcommand")
+        );
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[test]
+    fn multiline_and_escaped_pastes_remain_literal() {
+        let mut editor = editor();
+        editor.paste("//exit".into());
+        assert_eq!(
+            editor.submit().unwrap(),
+            Some(Submission::Prompt("/exit".into()))
+        );
+        editor.paste("/create python-demo --template python\n/exit".into());
+        assert_eq!(
+            editor.submit().unwrap(),
+            Some(Submission::Prompt(
+                "/create python-demo --template python\n/exit".into()
             ))
         );
-    }
-
-    #[test]
-    fn pasted_commands_and_fenced_code_remain_literal() {
-        let mut draft = Draft::default();
-        draft.accept("example\n/exit\n/send".into()).unwrap();
-        draft.accept("```text".into()).unwrap();
-        draft.accept("/cancel".into()).unwrap();
-        draft.accept("```".into()).unwrap();
+        editor.paste("  print('hi')  \r\n/exit\r\n/send".into());
         assert_eq!(
-            draft.accept("/send".into()).unwrap(),
-            Some(EditorOutcome::Send(
-                "example\n/exit\n/send\n```text\n/cancel\n```".into()
-            ))
+            editor.submit().unwrap(),
+            Some(Submission::Prompt("  print('hi')  \n/exit\n/send".into()))
         );
     }
 
     #[test]
-    fn commands_do_not_discard_pending_input() {
-        let mut draft = Draft::default();
-        draft.accept("keep me".into()).unwrap();
-        assert!(draft.accept("/status".into()).is_err());
-        assert!(draft.accept("/exit".into()).is_err());
+    fn screen_commands_can_be_completed_or_pasted() {
+        let mut editor = editor();
+        editor.draft.text.set_buffer("/log".into());
+        key(&mut editor, KeyCode::Tab);
+        assert_eq!(editor.submit().unwrap(), Some(Submission::Logs));
+        editor.draft.text.set_buffer("/changes ".into());
+        assert_eq!(editor.submit().unwrap(), Some(Submission::Changes));
+        editor.paste("/changes".into());
+        assert_eq!(editor.submit().unwrap(), Some(Submission::Changes));
+    }
+
+    #[test]
+    fn composer_pans_at_exact_width_without_splitting_a_wide_glyph() {
+        let mut editor = editor();
+        editor.draft.text.set_buffer("🧭ab".into());
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(6, 1)).unwrap();
+        let style = Style::default();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                editor.render(frame, area, true, style, style, "");
+            })
+            .unwrap();
+        terminal
+            .backend()
+            .assert_buffer(&ratatui::buffer::Buffer::with_lines(["›  ab "]));
         assert_eq!(
-            draft.accept("/send".into()).unwrap(),
-            Some(EditorOutcome::Send("keep me".into()))
+            terminal.get_cursor_position().unwrap(),
+            ratatui::layout::Position::new(5, 0)
         );
     }
 
     #[test]
-    fn literal_escape_cancel_and_empty_input() {
-        let mut draft = Draft::default();
-        assert!(draft.accept("/send".into()).is_err());
-        draft.accept("//exit".into()).unwrap();
+    fn legacy_multiline_send_leaves_fenced_content_literal() {
+        let mut editor = editor();
+        editor.draft.text.set_buffer("  content  \n/send".into());
         assert_eq!(
-            draft.accept("/send".into()).unwrap(),
-            Some(EditorOutcome::Send("/exit".into()))
+            editor.submit().unwrap(),
+            Some(Submission::Prompt("  content  ".into()))
         );
-        draft.accept("draft".into()).unwrap();
+        editor.draft.text.set_buffer("```\n/send".into());
         assert_eq!(
-            draft.accept("/cancel".into()).unwrap(),
-            Some(EditorOutcome::Cancel)
+            editor.submit().unwrap(),
+            Some(Submission::Prompt("```\n/send".into()))
         );
+    }
+
+    #[test]
+    fn invalid_commands_leave_the_current_draft_editable() {
+        let mut editor = editor();
+        editor.draft.text.set_buffer("/invalid".into());
+        assert!(editor.submit().is_err());
+        assert_eq!(editor.draft.text.get_buffer(), "/invalid");
+        key(&mut editor, KeyCode::Home);
+        key(&mut editor, KeyCode::Char('/'));
         assert_eq!(
-            draft.accept("/status".into()).unwrap(),
-            Some(EditorOutcome::Command(Command::Status))
+            editor.submit().unwrap(),
+            Some(Submission::Prompt("/invalid".into()))
         );
+    }
+
+    #[test]
+    fn edits_graphemes_and_preserves_a_draft_while_browsing_history() {
+        let mut editor = editor();
+        editor.paste("e\u{301}🧭".into());
+        key(&mut editor, KeyCode::Left);
+        key(&mut editor, KeyCode::Backspace);
+        assert_eq!(
+            editor.submit().unwrap(),
+            Some(Submission::Prompt("🧭".into()))
+        );
+        editor.paste("keep this".into());
+        editor.browse_history(true).unwrap();
+        assert_eq!(editor.draft.text.get_buffer(), "🧭");
+        editor.browse_history(false).unwrap();
+        assert_eq!(editor.draft.text.get_buffer(), "keep this");
     }
 }

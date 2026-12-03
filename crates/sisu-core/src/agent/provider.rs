@@ -6,8 +6,8 @@ use rig::DynModel;
 use rig::catalog::Catalog;
 use rig::completion::{CompletionRequest, Message};
 use rig::operation::Completion;
-use rig::providers::ollama::Ollama;
 use rig::providers::ollama::extension::{KeepAlive, OllamaOptions};
+use rig::providers::ollama::{Ollama, OllamaConfig};
 use rig::streaming::{Item, StreamEvent};
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc::UnboundedSender;
@@ -32,8 +32,25 @@ impl RigRuntime {
         config: AgentConfig,
         tx: Option<UnboundedSender<AgentEvent>>,
     ) -> Result<Self, LlmError> {
-        let planner_model = Self::connect_model(&config.planner.model_ref)?;
-        let coder_model = Self::connect_model(&config.coder.model_ref)?;
+        Self::connect(config, tx, None)
+    }
+
+    /// Connects native Ollama models to the supplied daemon base URL.
+    pub fn with_endpoint(
+        config: AgentConfig,
+        tx: Option<UnboundedSender<AgentEvent>>,
+        endpoint: &str,
+    ) -> Result<Self, LlmError> {
+        Self::connect(config, tx, Some(endpoint))
+    }
+
+    fn connect(
+        config: AgentConfig,
+        tx: Option<UnboundedSender<AgentEvent>>,
+        endpoint: Option<&str>,
+    ) -> Result<Self, LlmError> {
+        let planner_model = Self::connect_model(&config.planner.model_ref, endpoint)?;
+        let coder_model = Self::connect_model(&config.coder.model_ref, endpoint)?;
 
         Ok(Self {
             planner_model,
@@ -43,9 +60,16 @@ impl RigRuntime {
         })
     }
 
-    fn connect_model(model_ref: &str) -> Result<DynModel<Completion>, LlmError> {
+    fn connect_model(
+        model_ref: &str,
+        endpoint: Option<&str>,
+    ) -> Result<DynModel<Completion>, LlmError> {
         if let Some(local_id) = model_ref.strip_prefix("ollama/") {
-            Ok(Ollama::new().native_completion(local_id).erase())
+            let client = match endpoint {
+                Some(endpoint) => OllamaConfig::new().with_base_url(endpoint).client(),
+                None => Ollama::new(),
+            };
+            Ok(client.native_completion(local_id).erase())
         } else {
             Catalog::default()
                 .connect(model_ref)
@@ -179,7 +203,7 @@ impl LlmRuntime for RigRuntime {
         &self,
         prompt: &MilestonePrompt,
     ) -> Result<LlmResponse<GeneratedPayload>, LlmError> {
-        self.emit(AgentEvent::Status("Generating milestone code...".into()));
+        self.emit(AgentEvent::Status("Generating code...".into()));
         let preamble = format!("{EXECUTOR_SYSTEM_PROMPT}\n\n{}", prompt.static_prefix);
         self.stream_and_parse(
             &self.coder_model,

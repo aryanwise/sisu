@@ -5,6 +5,7 @@ mod display;
 mod input;
 mod llm;
 mod session;
+mod tui;
 
 use clap::{CommandFactory, FromArgMatches};
 use commands::{Args, Command};
@@ -43,75 +44,86 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(args: Args, display: &mut Display) -> Result<u8, String> {
-    let workspace = std::fs::canonicalize(&args.workspace)
-        .map_err(|e| format!("Cannot open workspace {}: {e}", args.workspace.display()))?;
-    if !workspace.is_dir() {
-        return Err("Workspace must be a directory.".into());
+async fn run(mut args: Args, display: &mut Display) -> Result<u8, String> {
+    if let Some(Command::Create { path, template }) = &args.command {
+        let report = app::create_project(&args.workspace.join(path), template)?;
+        display.render(&Event::Output {
+            kind: "create".into(),
+            data: serde_json::json!(report),
+        })?;
+        return Ok(0);
     }
-    let config = config::Config::load(
-        &workspace,
-        &config::Overrides {
-            model: args.model,
-            endpoint: args.endpoint,
-            timeout_secs: args.timeout_secs,
-            context_limit: args.context_limit,
-        },
-    )?;
-    let interactive = args.command.is_none() && io::stdin().is_terminal();
-    let mut app = app::App::new(workspace, config, display);
+    if let Some(Command::Open { path }) = &args.command {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Err("`sisu open` needs an interactive terminal.".into());
+        }
+        args.workspace = app::project_path(&args.workspace, path)?;
+        args.command = None;
+    }
+    let workspace = app::open_workspace(&args.workspace)?;
+    let overrides = config::Overrides {
+        model: args.model,
+        endpoint: args.endpoint,
+        timeout_secs: args.timeout_secs,
+        context_limit: args.context_limit,
+    };
+    let config = config::Config::load(&workspace, &overrides)?;
+    if args.command.is_none() && io::stdin().is_terminal() {
+        if args.json {
+            return Err(
+                "Interactive --json is unsupported. Use a subcommand or pipe a prompt.".into(),
+            );
+        }
+        if !io::stdout().is_terminal() {
+            return Err(
+                "The terminal UI needs terminal output. Use a subcommand or pipe a prompt.".into(),
+            );
+        }
+        let context_limit = config.context_limit;
+        let (request_tx, request_rx) = tokio::sync::mpsc::channel(1);
+        let (update_tx, update_rx) = tokio::sync::mpsc::unbounded_channel();
+        let editor = input::Editor::new(app::App::history_path(&workspace)?, workspace.clone())?;
+        let no_color = args.no_color || std::env::var_os("NO_COLOR").is_some();
+        let worker_workspace = workspace.clone();
+        // Move dispatch to a separate Tokio task so filesystem work in core
+        // cannot hold up reads or draws on the terminal.
+        let worker = tokio::spawn(async move {
+            let mut display = Display::for_tui(args.quiet, update_tx);
+            let mut app = app::App::new(worker_workspace, config, overrides, &mut display);
+            if let Some(id) = args.session {
+                app.restore_session(&id)?;
+            }
+            app.run_interactive(request_rx).await
+        });
+        let interface = tui::run(
+            &workspace,
+            context_limit,
+            no_color,
+            editor,
+            request_tx,
+            update_rx,
+        )
+        .await;
+        let result = worker
+            .await
+            .map_err(|e| format!("Command worker failed: {e}"))?;
+        result?;
+        interface?;
+        return Ok(0);
+    }
+    let mut app = app::App::new(workspace, config, overrides, display);
     if let Some(id) = args.session {
         app.restore_session(&id)?;
     }
-    if !interactive {
-        let command = match args.command {
-            Some(command) => command,
-            None => Command::Chat {
-                prompt: vec!["-".into()],
-            },
-        };
-        let command = resolve_stdin(command)?;
-        if let Err(error) = app.dispatch(command).await {
-            app.record_failure(&error)?;
-            return Ok(1);
-        }
-        return Ok(app.exit_code);
+    let command = args.command.unwrap_or_else(|| Command::Chat {
+        prompt: vec!["-".into()],
+    });
+    let command = resolve_stdin(command)?;
+    if let Err(error) = app.dispatch(command, None).await {
+        app.record_failure(&error)?;
+        return Ok(1);
     }
-    // Do not place a line editor on stdout when machine output was requested.
-    if app.display.json {
-        return Err("Interactive --json is unsupported. Use a subcommand or pipe a prompt.".into());
-    }
-    app.output("welcome", serde_json::json!("Sisu — /help for commands. Write a prompt, then /send on its own line. // escapes a literal slash command."))?;
-    let history = app.history_path()?;
-    let mut editor = input::Editor::new(history)?;
-    editor.set_workspace(app.workspace.clone());
-    editor.set_no_color(args.no_color || std::env::var_os("NO_COLOR").is_some());
-    loop {
-        editor.update_completions(app.completions());
-        let prompt = app.prompt();
-        // The editor owns terminal input only while idle. During requests Ctrl+C
-        // belongs to the async operation; no output races with an active editor.
-        let (returned_editor, outcome) = tokio::task::spawn_blocking(move || {
-            let outcome = editor.read(&prompt);
-            (editor, outcome)
-        })
-        .await
-        .map_err(|e| format!("Input task failed: {e}"))?;
-        editor = returned_editor;
-        let command = match outcome? {
-            input::EditorOutcome::Send(prompt) => app.prompt_command(prompt),
-            input::EditorOutcome::Command(command) => command,
-            input::EditorOutcome::Cancel => continue,
-            input::EditorOutcome::Exit => break,
-        };
-        match app.dispatch(command).await {
-            Ok(true) => break,
-            Ok(false) => {}
-            Err(error) => app.record_failure(&error)?,
-        }
-    }
-    app.save()?;
-    Ok(0)
+    Ok(app.exit_code)
 }
 
 fn resolve_stdin(command: Command) -> Result<Command, String> {
@@ -131,6 +143,38 @@ fn resolve_stdin(command: Command) -> Result<Command, String> {
             }
             let goal = read_prompt(io::stdin().lock())?;
             Ok(Command::Plan { goal: vec![goal] })
+        }
+        Command::Build {
+            goal,
+            command,
+            use_plan,
+            language,
+        } if goal == ["-"] => {
+            if io::stdin().is_terminal() {
+                return Err("Pipe a goal into `sisu build -`.".into());
+            }
+            let goal = read_prompt(io::stdin().lock())?;
+            Ok(Command::Build {
+                goal: vec![goal],
+                command,
+                use_plan,
+                language,
+            })
+        }
+        Command::Repair {
+            goal,
+            command,
+            max_attempts,
+        } if goal == ["-"] => {
+            if io::stdin().is_terminal() {
+                return Err("Pipe a goal into `sisu repair -`.".into());
+            }
+            let goal = read_prompt(io::stdin().lock())?;
+            Ok(Command::Repair {
+                goal: vec![goal],
+                command,
+                max_attempts,
+            })
         }
         other => Ok(other),
     }

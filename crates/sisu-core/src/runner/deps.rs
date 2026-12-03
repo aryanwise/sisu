@@ -6,10 +6,10 @@ use std::time::Duration;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
-use tokio::time::timeout;
 
 use super::RunnerError;
 use super::diagnostics::PackageEcosystem;
+use super::executor::command_output;
 
 /// Result of attempting an allowlisted dependency installation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,16 +159,7 @@ impl DependencyInstaller {
             cmd.env(k, v);
         }
 
-        let output = timeout(command_timeout, cmd.output())
-            .await
-            .map_err(|_| RunnerError::Timeout {
-                command: display.clone(),
-                timeout_secs: command_timeout.as_secs(),
-            })?
-            .map_err(|source| RunnerError::SpawnFailed {
-                command: display.clone(),
-                source,
-            })?;
+        let output = command_output(cmd, &display, command_timeout).await?;
 
         Ok(DependencyInstallResult {
             ecosystem,

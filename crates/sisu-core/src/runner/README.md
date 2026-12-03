@@ -1,6 +1,6 @@
 # Execution & Dependency Runner (`crates/sisu-core/src/runner/`)
 
-The `runner` module executes verification commands (`cargo check`, `pytest`, `tsc --noEmit`), parses multi-language stderr/stdout into structured diagnostics, creates non-destructive Git checkpoints prior to file edits, and executes strictly allowlisted dependency installations (`cargo add`, `uv add`, `npm install`) when missing-package errors are detected.
+The `runner` module prepares Build dependencies, executes verification commands, parses diagnostics, and captures Git checkpoints. The repair pipeline also uses the runner for allowlisted dependency installation.
 
 ## Architecture & Data Flow
 
@@ -28,7 +28,9 @@ SisuEngine / sisu check
 | File | Public Structs / Enums | Public Functions | Responsibility |
 | --- | --- | --- | --- |
 | `mod.rs` | `RunnerError` | Re-exports all runner primitives | Unified runner facade and error type. |
-| `executor.rs` | `CommandRunner`, `CheckResult` | `CommandRunner::run_check`, `checkpoint`, `restore`, `install_dependency`, `tokenize_command` | Runs verification commands directly without a shell, preferring project-local `.venv/bin` and `node_modules/.bin` binaries, and surfaces parsed diagnostics. |
+| `executor.rs` | `CommandRunner`, `CheckResult` | `CommandRunner::run_check`, `checkpoint`, `restore`, `install_dependency`, `tokenize_command` | Runs verification commands directly, prefers project-local `.venv/bin` and `node_modules/.bin` binaries, and surfaces parsed diagnostics. Cancellation and timeouts terminate the child process group on Unix. |
 | `diagnostics.rs` | `Diagnostic`, `DiagnosticLanguage`, `MissingPackage`, `PackageEcosystem` | `parse_diagnostics`, `parse_rust_diagnostics`, `parse_python_diagnostics`, `parse_typescript_diagnostics`, `extract_backtick_symbols`, `extract_quoted_symbols` | Parses Rust, Python, and TypeScript compiler/test failures into failing file, 1-based line/column, error code, failing symbols, and missing external packages. |
-| `git.rs` | `GitCheckpoint`, `CheckpointOutcome` | `is_git_repository`, `create_checkpoint`, `restore_checkpoint` | Creates non-destructive Git snapshot commits using an isolated `GIT_INDEX_FILE` without disturbing `HEAD`, branch state, or the user's staging area. |
+| `git.rs` | `GitCheckpoint`, `CheckpointOutcome`, `CheckpointDiff`, `CheckpointFile`, `RestoreReport` | `create_checkpoint`, `list_checkpoints`, `checkpoint_diff`, `checkpoint_diff_paths`, `checkpoint_file_digest`, `restore_checkpoint_changes` | Captures Git worktree snapshots in an isolated index. Selective restore verifies recorded file digests, updates only selected paths, and preserves the user's staging area. |
+| `lock.rs` | `WorkspaceLock` | `WorkspaceLock::acquire` | Uses OS advisory locking to serialize Sisu workspace edits across sessions. |
+| `build_setup.rs` | Internal `BuildEnvironment` | Internal | Prepares project-local Python, Rust, and TypeScript dependencies. Setup is refreshed when dependency declarations change. |
 | `deps.rs` | `DependencyInstaller`, `DependencyInstallResult` | `DependencyInstaller::validate_package_name`, `allowlisted_command`, `install` | Enforces strict bare registry name validation (blocking flags, URLs, path traversal, and shell metacharacters) and executes only `cargo add`, `uv add`, or `npm install`. |

@@ -1,9 +1,15 @@
+use crate::input::Editor;
+use crate::llm::ModelMessage;
+use crate::session::{Mode, SavedBuild};
 use serde::Serialize;
 use serde_json::Value;
+use sisu_core::AgentEvent;
 use std::io::{self, Write};
+use std::path::PathBuf;
+use tokio::sync::mpsc::UnboundedSender;
 
 /// The same events drive terminal output, JSON output, and the session journal.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
     Started { operation: String },
@@ -14,10 +20,57 @@ pub enum Event {
     Output { kind: String, data: Value },
 }
 
+#[derive(Clone, Copy)]
+pub enum Phase {
+    Idle,
+    Running,
+    Slicing,
+    Repairing,
+    Done,
+    Error,
+}
+
+pub enum Update {
+    Event(Event),
+    Agent(AgentEvent),
+    Log(String),
+    Progress(String),
+    Applied(Vec<String>),
+    Verified(String),
+    Preview {
+        file: String,
+        lines: Option<(usize, usize)>,
+        text: String,
+    },
+    Patch {
+        file: String,
+        original: String,
+        replacement: String,
+    },
+    Workspace {
+        path: PathBuf,
+        context_limit: u64,
+        editor: Editor,
+    },
+    Conversation(Vec<ModelMessage>),
+    BuildHistory(Option<SavedBuild>),
+    Phase(Phase),
+    BudgetEstimate(u64),
+    CompletionEstimate(u64),
+    Ready {
+        model: String,
+        mode: Mode,
+        completions: Vec<String>,
+        phase: Phase,
+    },
+    Exit,
+}
+
 pub struct Display {
     pub json: bool,
     pub quiet: bool,
     stream_open: bool,
+    pub updates: Option<UnboundedSender<Update>>,
 }
 
 impl Display {
@@ -26,6 +79,20 @@ impl Display {
             json,
             quiet,
             stream_open: false,
+            updates: None,
+        }
+    }
+
+    pub fn for_tui(quiet: bool, updates: UnboundedSender<Update>) -> Self {
+        Self {
+            updates: Some(updates),
+            ..Self::new(false, quiet)
+        }
+    }
+
+    pub fn update(&self, update: Update) {
+        if let Some(tx) = &self.updates {
+            let _ = tx.send(update);
         }
     }
 
@@ -36,6 +103,10 @@ impl Display {
                 Event::Started { .. } | Event::Delta { .. } | Event::Finished { .. }
             )
         {
+            return Ok(());
+        }
+        if self.updates.is_some() {
+            self.update(Update::Event(event.clone()));
             return Ok(());
         }
         if self.json {

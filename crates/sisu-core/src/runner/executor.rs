@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -74,10 +75,24 @@ impl CommandRunner {
             cmd.env("PATH", path_env);
         }
 
+        // Timestamp-based Python caches can retain the previous implementation after
+        // two same-size edits in one second. Give each check a fresh cache namespace.
+        let python_check = is_python_program(&tokens[0]);
+        let bytecode_cache =
+            python_check
+                .then(tempfile::tempdir)
+                .transpose()
+                .map_err(|source| RunnerError::SpawnFailed {
+                    command: command_str.to_owned(),
+                    source,
+                })?;
+        if let Some(cache) = &bytecode_cache {
+            cmd.env("PYTHONPYCACHEPREFIX", cache.path());
+            cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+        }
+
         // If workspace has a local .venv site-packages and user runs python/pytest, surface it cleanly.
-        if is_python_program(&tokens[0])
-            && let Some(site_packages) = find_venv_site_packages(workspace)
-        {
+        if python_check && let Some(site_packages) = find_venv_site_packages(workspace) {
             let existing = std::env::var("PYTHONPATH").unwrap_or_default();
             let joined = if existing.is_empty() {
                 site_packages.display().to_string()
@@ -91,16 +106,7 @@ impl CommandRunner {
             cmd.env(k, v);
         }
 
-        let output = timeout(self.timeout, cmd.output())
-            .await
-            .map_err(|_| RunnerError::Timeout {
-                command: command_str.to_string(),
-                timeout_secs: self.timeout.as_secs(),
-            })?
-            .map_err(|source| RunnerError::SpawnFailed {
-                command: command_str.to_string(),
-                source,
-            })?;
+        let output = command_output(cmd, command_str, self.timeout).await?;
 
         let duration_ms = start.elapsed().as_millis();
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -152,9 +158,59 @@ impl CommandRunner {
     }
 }
 
+/// Collects output from a non-interactive workspace command. On Unix both a timeout and dropping
+/// the future stop the command's process group. On other platforms Tokio stops the direct child.
+pub(super) async fn command_output(
+    mut command: Command,
+    display: &str,
+    deadline: Duration,
+) -> Result<Output, RunnerError> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+
+    let spawn_error = |source| RunnerError::SpawnFailed {
+        command: display.to_owned(),
+        source,
+    };
+    let child = command.spawn().map_err(spawn_error)?;
+    #[cfg(unix)]
+    let mut group = ProcessGroup(child.id().and_then(|id| libc::pid_t::try_from(id).ok()));
+
+    let output = timeout(deadline, child.wait_with_output()).await;
+    #[cfg(unix)]
+    if matches!(&output, Ok(Ok(_))) {
+        group.0 = None;
+    }
+    output
+        .map_err(|_| RunnerError::Timeout {
+            command: display.to_owned(),
+            timeout_secs: deadline.as_secs(),
+        })?
+        .map_err(spawn_error)
+}
+
+#[cfg(unix)]
+struct ProcessGroup(Option<libc::pid_t>);
+
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        if let Some(id) = self.0 {
+            // `process_group(0)` made the spawned PID the group ID. Cancelling the
+            // whole group also stops commands spawned by a package manager or shell.
+            unsafe { libc::killpg(id, libc::SIGKILL) };
+        }
+    }
+}
+
 /// Resolves a binary name, preferring project-local `.venv/bin/<prog>` and
 /// `node_modules/.bin/<prog>` before falling back to `$PATH` and `~/.cargo/bin`.
-fn resolve_program(workspace: &Path, program: &str) -> PathBuf {
+pub(super) fn resolve_program(workspace: &Path, program: &str) -> PathBuf {
     let as_path = Path::new(program);
     if as_path.is_absolute() || program.contains('/') {
         return as_path.to_path_buf();
@@ -162,12 +218,24 @@ fn resolve_program(workspace: &Path, program: &str) -> PathBuf {
 
     let local_candidates = [
         workspace.join(".venv/bin").join(program),
+        workspace
+            .join(".venv/Scripts")
+            .join(format!("{program}.exe")),
         workspace.join("venv/bin").join(program),
         workspace.join("node_modules/.bin").join(program),
     ];
     for candidate in local_candidates {
         if candidate.is_file() {
             return candidate;
+        }
+    }
+
+    if matches!(program, "python" | "python3") {
+        for path in [".venv/bin/python", ".venv/Scripts/python.exe"] {
+            let candidate = workspace.join(path);
+            if candidate.is_file() {
+                return candidate;
+            }
         }
     }
 
@@ -185,7 +253,7 @@ fn resolve_program(workspace: &Path, program: &str) -> PathBuf {
 
 /// Ensures standard local toolchain directories (`~/.cargo/bin`, `/opt/homebrew/bin`,
 /// `/usr/local/bin`) are present on `PATH` when invoked from minimal non-login environments.
-fn augmented_path() -> Option<std::ffi::OsString> {
+pub(super) fn augmented_path() -> Option<std::ffi::OsString> {
     let existing = std::env::var_os("PATH").unwrap_or_default();
     let mut dirs: Vec<PathBuf> = std::env::split_paths(&existing).collect();
     let mut candidates = Vec::new();
@@ -279,6 +347,59 @@ pub fn tokenize_command(input: &str) -> Result<Vec<String>, RunnerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn delayed_child() -> tempfile::TempDir {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join("check.sh"),
+            "(sleep 1; touch survived) &\ntouch started\nwait\n",
+        )
+        .unwrap();
+        workspace
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_a_check_stops_its_descendants() {
+        let workspace = delayed_child();
+        let path = workspace.path().to_path_buf();
+        let check = tokio::spawn(async move {
+            CommandRunner::default()
+                .run_check(&path, "/bin/sh ./check.sh")
+                .await
+        });
+        timeout(Duration::from_secs(3), async {
+            while !workspace.path().join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        check.abort();
+        assert!(check.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(!workspace.path().join("survived").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timing_out_a_check_stops_its_descendants() {
+        let workspace = delayed_child();
+        let runner = CommandRunner {
+            timeout: Duration::from_millis(500),
+            ..CommandRunner::default()
+        };
+        assert!(matches!(
+            runner
+                .run_check(workspace.path(), "/bin/sh ./check.sh")
+                .await,
+            Err(RunnerError::Timeout { .. })
+        ));
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(workspace.path().join("started").exists());
+        assert!(!workspace.path().join("survived").exists());
+    }
 
     #[test]
     fn tokenizes_commands_safely() {

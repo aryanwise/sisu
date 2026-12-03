@@ -1,3 +1,5 @@
+.github
+
 # Rust
 target/
 
@@ -20,8 +22,10 @@ project/
 code_milestone_response.txt
 
 # Local CLI conversation state (project configuration can be committed)
+.sisu/
 .sisu/sessions/
 .sisu/history.txt
+.sisu/workspace.lock
 
 # References
 reference_codes/

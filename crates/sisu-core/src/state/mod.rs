@@ -66,13 +66,23 @@ impl WorkspaceState {
     /// Loads `AGENTS.md`, `.sisu/milestones.md` (single `[>]` milestone only),
     /// `.sisu/config.toml`, and attaches the `.sisu/logs.jsonl` store.
     pub fn load(workspace: impl AsRef<Path>) -> Result<Self, StateError> {
-        let workspace = workspace.as_ref();
+        Self::load_with_milestone(workspace.as_ref(), true)
+    }
+
+    pub(crate) fn load_with_milestone(
+        workspace: &Path,
+        include_milestone: bool,
+    ) -> Result<Self, StateError> {
         if !workspace.is_dir() {
             return Err(StateError::InvalidWorkspace(workspace.to_path_buf()));
         }
         let config = SisuConfig::load(workspace)?;
         let agents = AgentsRules::load(workspace)?;
-        let active_milestone = load_active_milestone(workspace)?;
+        let active_milestone = if include_milestone {
+            load_active_milestone(workspace)?
+        } else {
+            None
+        };
         let logs = AttemptLogStore::for_workspace(workspace);
 
         Ok(Self {

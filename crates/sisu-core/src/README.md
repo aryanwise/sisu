@@ -35,6 +35,7 @@
 | Path | Public Entry Points | Role |
 | --- | --- | --- |
 | `lib.rs` | `SisuEngine`, `RepairReport`, `RepairStatus`, `EngineError` | Wires all pipeline modules into `SisuEngine::check_workspace` and `SisuEngine::repair_workspace` and re-exports the crate API. |
+| `build.rs` | `SisuEngine::build_goal_observed`, `SisuEngine::run_saved_plan`, `BuildOptions`, `BuildEvent`, `BuildReport` | Builds a goal directly and verifies it with AST repair. Also executes a saved milestone plan when selected. |
 | `models.rs` | `ProjectPlan`, `Milestone`, `TaskStatus`, `GeneratedPayload`, `FileWrite`, `RepairPayload`, `FilePatch` | Shared serializable JSON/schema contracts exchanged between planner, executor, repair agent, and CLI. |
 | `state/` | `WorkspaceState`, `AgentsRules`, `ActiveMilestone`, `AttemptLogStore`, `SisuConfig`, `init_workspace` | Workspace initialization, `AGENTS.md` rule enforcement, `[>]` milestone extraction, loop-detecting JSONL logs, and plan validation. |
 | `runner/` | `CommandRunner`, `CheckResult`, `Diagnostic`, `MissingPackage`, `GitCheckpoint`, `DependencyInstaller` | Verification command runner, multi-language stderr parser, non-destructive Git checkpoints, and allowlisted dependency installer. |

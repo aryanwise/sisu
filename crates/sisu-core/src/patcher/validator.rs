@@ -7,11 +7,12 @@ use serde::{Deserialize, Serialize};
 use tree_sitter::Node;
 
 use super::SafePatchError;
+use super::generated::{WriteCandidate, commit_candidates};
 use super::sanitizer::{detect_lazy_truncation, strip_prose_and_fences};
 use crate::knowledge::CodeContext;
 use crate::models::FilePatch;
 use crate::repair::tree_sitter::{
-    CodeSlice, LanguageError, SliceKind, apply_patch, parser_for_path,
+    CodeSlice, LanguageError, PatchError, SliceKind, parser_for_path,
 };
 use crate::state::AgentsRules;
 
@@ -43,6 +44,17 @@ impl SafePatcher {
         patches: &[FilePatch],
         active_context: Option<&CodeContext>,
     ) -> Result<Vec<AppliedPatch>, SafePatchError> {
+        self.try_apply_patches(workspace, agents, patches, active_context, |_, _, _| Ok(()))
+    }
+
+    pub(crate) fn try_apply_patches(
+        &self,
+        workspace: &Path,
+        agents: &AgentsRules,
+        patches: &[FilePatch],
+        active_context: Option<&CodeContext>,
+        mut observe: impl FnMut(&Path, &str, &str) -> Result<(), SafePatchError>,
+    ) -> Result<Vec<AppliedPatch>, SafePatchError> {
         if patches.is_empty() {
             return Err(SafePatchError::EmptyPatchSet);
         }
@@ -56,11 +68,9 @@ impl SafePatcher {
 
         // Stage per-file edits in memory first so any failure aborts with zero disk writes.
         struct StagedFile {
-            rel_path: PathBuf,
-            full_path: PathBuf,
             original_source: String,
             current_source: String,
-            edits: Vec<(Range<usize>, String)>,
+            edited: bool,
         }
 
         let mut staged_order: Vec<PathBuf> = Vec::new();
@@ -101,15 +111,18 @@ impl SafePatcher {
                         path: full_path.clone(),
                         source,
                     })?;
+                if active_context.is_some_and(|context| {
+                    context.file == rel_path && context.original_source != original_source
+                }) {
+                    return Err(PatchError::StaleSource.into());
+                }
                 staged_order.push(rel_path.clone());
                 staged.insert(
                     rel_path.clone(),
                     StagedFile {
-                        rel_path: rel_path.clone(),
-                        full_path: full_path.clone(),
                         current_source: original_source.clone(),
                         original_source,
-                        edits: Vec::new(),
+                        edited: false,
                     },
                 );
             }
@@ -117,8 +130,7 @@ impl SafePatcher {
             let entry = staged.get_mut(&rel_path).expect("staged entry inserted");
 
             // Locate exact target byte range in current staged content.
-            let matching_ctx =
-                active_context.filter(|ctx| ctx.file == rel_path && entry.edits.is_empty());
+            let matching_ctx = active_context.filter(|ctx| ctx.file == rel_path && !entry.edited);
 
             let range = locate_target_range(
                 &entry.current_source,
@@ -135,55 +147,33 @@ impl SafePatcher {
             next.push_str(&entry.current_source[..range.start]);
             next.push_str(&cleaned_replacement);
             next.push_str(&entry.current_source[range.end..]);
-            entry.edits.push((range, cleaned_replacement));
+            entry.edited = true;
             entry.current_source = next;
         }
 
         // Gate 4: Validate Tree-sitter syntax on EVERY candidate file BEFORE writing ANY file.
-        let mut syntax_checked_map: HashMap<PathBuf, bool> = HashMap::new();
-        for rel_path in &staged_order {
-            let entry = &staged[rel_path];
-            let checked =
-                validate_syntax(&entry.full_path, &entry.rel_path, &entry.current_source)?;
-            syntax_checked_map.insert(rel_path.clone(), checked);
-        }
-
-        // Gate 5: Commit atomically via `crate::repair::tree_sitter::apply_patch`.
-        let mut applied = Vec::new();
+        let mut candidates = Vec::new();
         for rel_path in staged_order {
-            let entry = staged.remove(&rel_path).expect("staged entry exists");
-            let bytes_before = entry.original_source.len();
-            let bytes_after = entry.current_source.len();
-
-            if entry.edits.len() == 1 {
-                let (range, replacement) = &entry.edits[0];
-                let slice = make_code_slice(&entry.original_source, range.clone());
-                apply_patch(
-                    &entry.full_path,
-                    &entry.original_source,
-                    &slice,
-                    replacement,
-                )?;
-            } else {
-                // Multiple edits to the same file: replace the exact minimal changed span atomically.
-                let slice = make_code_slice(&entry.original_source, 0..entry.original_source.len());
-                apply_patch(
-                    &entry.full_path,
-                    &entry.original_source,
-                    &slice,
-                    &entry.current_source,
-                )?;
+            let entry = &staged[&rel_path];
+            if entry.current_source == entry.original_source {
+                continue;
             }
-
-            applied.push(AppliedPatch {
-                file: entry.rel_path,
-                bytes_before,
-                bytes_after,
-                syntax_checked: syntax_checked_map.get(&rel_path).copied().unwrap_or(false),
+            let syntax_checked =
+                validate_syntax(&workspace.join(&rel_path), &rel_path, &entry.current_source)?;
+            candidates.push(WriteCandidate {
+                path: rel_path,
+                before: Some(&entry.original_source),
+                after: &entry.current_source,
+                syntax_checked,
             });
         }
-
-        Ok(applied)
+        if candidates.is_empty() {
+            return Err(SafePatchError::NoChanges);
+        }
+        for candidate in &candidates {
+            observe(&candidate.path, candidate.before.unwrap(), candidate.after)?;
+        }
+        commit_candidates(&canon_workspace, candidates)
     }
 }
 
@@ -292,7 +282,7 @@ fn locate_target_range(
     })
 }
 
-fn make_code_slice<'a>(source: &'a str, range: Range<usize>) -> CodeSlice<'a> {
+pub(super) fn make_code_slice(source: &str, range: Range<usize>) -> CodeSlice<'_> {
     let start_line = source[..range.start]
         .bytes()
         .filter(|&b| b == b'\n')
@@ -308,7 +298,7 @@ fn make_code_slice<'a>(source: &'a str, range: Range<usize>) -> CodeSlice<'a> {
     }
 }
 
-fn normalize_safe_relative_path(raw: &str) -> Result<PathBuf, SafePatchError> {
+pub(crate) fn normalize_safe_relative_path(raw: &str) -> Result<PathBuf, SafePatchError> {
     let trimmed = raw.trim().replace('\\', "/");
     if trimmed.is_empty() {
         return Err(SafePatchError::PathEscape {
@@ -338,6 +328,31 @@ fn normalize_safe_relative_path(raw: &str) -> Result<PathBuf, SafePatchError> {
         return Err(SafePatchError::PathEscape {
             path: PathBuf::from(raw),
         });
+    }
+    if normalized.components().any(|part| {
+        let name = part.as_os_str().to_string_lossy();
+        [".git", ".sisu", "AGENTS.md"]
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved))
+    }) {
+        return Err(SafePatchError::ReservedPath { path: normalized });
+    }
+    if normalized
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            [
+                "Cargo.lock",
+                "package-lock.json",
+                "npm-shrinkwrap.json",
+                "uv.lock",
+                "requirements-sisu.txt",
+            ]
+            .iter()
+            .any(|managed| name.eq_ignore_ascii_case(managed))
+        })
+    {
+        return Err(SafePatchError::ReservedPath { path: normalized });
     }
     Ok(normalized)
 }

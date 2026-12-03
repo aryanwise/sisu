@@ -1,6 +1,6 @@
 # `sisu-core` (`crates/sisu-core/`)
 
-`sisu-core` implements Sisu's v1 deterministic code repair pipeline wired into `SisuEngine` (`src/lib.rs`).
+`sisu-core` implements workspace repair and milestone execution through `SisuEngine`. Build applies validated file changes in milestone order and checks each milestone with the workspace verifier.
 
 ## Folder Map
 

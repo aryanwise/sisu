@@ -7,7 +7,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 #[command(
     name = "sisu",
     version,
-    about = "Plan and discuss software projects with a persistent local session",
+    about = "Chat, plan, and build in a persistent workspace session",
     disable_help_subcommand = true
 )]
 pub struct Args {
@@ -49,12 +49,26 @@ pub enum Command {
         #[arg(num_args = 0..)]
         prompt: Vec<String>,
     },
-    /// Generate a project plan; without a goal, display the saved plan. Use `plan validate` to validate it.
+    /// Generate or display a plan. Use `plan load <path>` to import JSON or `plan validate` to validate.
     Plan {
         #[arg(num_args = 0..)]
         goal: Vec<String>,
     },
-    /// Inspect or switch the active mode (chat or project).
+    /// Build a goal directly and repair failed checks. Pass --use-plan to execute the saved plan.
+    Build {
+        /// Override the trusted workspace check command.
+        #[arg(long)]
+        command: Option<String>,
+        /// Execute the session's saved plan.
+        #[arg(long, conflicts_with_all = ["goal", "language"])]
+        use_plan: bool,
+        /// Set the project language when it cannot be detected.
+        #[arg(long)]
+        language: Option<String>,
+        #[arg(num_args = 0.., required_unless_present = "use_plan")]
+        goal: Vec<String>,
+    },
+    /// Inspect or switch the active mode (chat, plan, or build).
     Mode { mode: Option<String> },
     /// Inspect or change the active model.
     Model { name: Option<String> },
@@ -89,8 +103,26 @@ pub enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Execute a milestone (unavailable until a sandbox backend is implemented).
-    Run { milestone: Option<String> },
+    /// Create a project and configure its workspace check.
+    Create {
+        path: PathBuf,
+        /// Starter template (rust, python, or typescript).
+        #[arg(long)]
+        template: String,
+    },
+    /// Open a project directory in the terminal.
+    #[command(visible_alias = "cd")]
+    Open { path: PathBuf },
+    /// Execute the reviewed, saved plan or one eligible milestone.
+    Run {
+        milestone: Option<String>,
+        /// Explicitly override the workspace check.
+        #[arg(long)]
+        command: Option<String>,
+        /// Show the saved plan and resolved check before execution.
+        #[arg(long)]
+        preview: bool,
+    },
     /// Verify the workspace check/test command and optionally run the deterministic repair loop.
     Check {
         /// Run the Sisu deterministic repair pipeline automatically on failures.
@@ -103,14 +135,37 @@ pub enum Command {
         #[arg(long)]
         max_attempts: Option<usize>,
     },
-    /// Retry a milestone (requires execution support).
-    Retry { milestone: Option<String> },
-    /// Show tracked workspace changes (requires workspace snapshots).
-    Diff,
-    /// Save a workspace checkpoint (requires workspace snapshots).
-    Checkpoint,
-    /// Restore a workspace checkpoint (requires workspace snapshots).
-    Restore { id: Option<String> },
+    /// Fix a failing workspace check directly, with an optional goal.
+    Repair {
+        /// Override the trusted workspace check command.
+        #[arg(long)]
+        command: Option<String>,
+        /// Maximum repair attempts.
+        #[arg(long)]
+        max_attempts: Option<usize>,
+        /// Desired behavior for the fix. Pass `-` to read it from stdin.
+        #[arg(num_args = 0..)]
+        goal: Vec<String>,
+    },
+    /// Retry the remaining plan, or one failed or interrupted milestone.
+    Retry {
+        milestone: Option<String>,
+        #[arg(long)]
+        command: Option<String>,
+    },
+    /// Show saved build changes or compare the workspace to a Git checkpoint.
+    Diff { checkpoint: Option<String> },
+    /// Save a Git checkpoint without changing the branch or staging area.
+    Checkpoint { label: Option<String> },
+    /// Preview or explicitly apply a checkpoint restore.
+    Restore {
+        id: Option<String>,
+        #[arg(long)]
+        apply: bool,
+        /// Limit the restore to this workspace-relative path (repeatable).
+        #[arg(long = "path")]
+        paths: Vec<PathBuf>,
+    },
     /// Inspect execution isolation capabilities.
     Sandbox { action: Option<String> },
     /// Display available commands or help for one command.
@@ -155,8 +210,11 @@ pub fn command_completions() -> Vec<String> {
         [
             "/send",
             "/mode chat",
-            "/mode project",
+            "/mode plan",
+            "/mode build",
             "/plan validate",
+            "/plan load",
+            "/build --use-plan",
             "/config show",
             "/context add",
             "/context remove",
@@ -172,7 +230,7 @@ pub fn command_completions() -> Vec<String> {
 }
 
 /// Tokenize arguments without invoking a shell or expanding variables or substitutions.
-fn split_words(input: &str) -> Result<Vec<String>, String> {
+pub(crate) fn split_words(input: &str) -> Result<Vec<String>, String> {
     let mut result = Vec::new();
     let mut word = String::new();
     let mut quote = None;

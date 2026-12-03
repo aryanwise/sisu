@@ -13,15 +13,13 @@ Workspace rules enforced by Sisu during automated code repair.
 ## Project Guidelines
 - Keep repairs minimal and strictly scoped to the failing diagnostic.
 - Prefer updating call sites to match verified local package signatures.
+- Let the package manager maintain dependency lockfiles.
 
 ## Do Not Touch
 - `.env`
 - `.env.*`
 - `.sisu/`
 - `.git/`
-- `Cargo.lock`
-- `package-lock.json`
-- `uv.lock`
 "#;
 
 const DEFAULT_MILESTONES_MD: &str = r#"# Sisu Milestones
@@ -60,17 +58,10 @@ pub fn init_workspace(workspace: &Path, force: bool) -> Result<InitReport, State
         ..SisuConfig::default()
     };
 
-    let files: [(&str, String); 4] = [
-        ("AGENTS.md", DEFAULT_AGENTS_MD.to_string()),
-        (".sisu/milestones.md", DEFAULT_MILESTONES_MD.to_string()),
-        (".sisu/logs.jsonl", String::new()),
-        (".sisu/config.toml", cfg.to_toml_string()),
-    ];
-
     let mut created = Vec::new();
     let mut skipped = Vec::new();
 
-    for (rel, contents) in files {
+    for (rel, contents) in initial_files(&cfg) {
         let full_path = workspace.join(rel);
         if full_path.exists() && !force {
             skipped.push(PathBuf::from(rel));
@@ -88,6 +79,15 @@ pub fn init_workspace(workspace: &Path, force: bool) -> Result<InitReport, State
         created,
         skipped,
     })
+}
+
+pub(crate) fn initial_files(config: &SisuConfig) -> [(&'static str, String); 4] {
+    [
+        ("AGENTS.md", DEFAULT_AGENTS_MD.to_string()),
+        (".sisu/milestones.md", DEFAULT_MILESTONES_MD.to_string()),
+        (".sisu/logs.jsonl", String::new()),
+        (".sisu/config.toml", config.to_toml_string()),
+    ]
 }
 
 #[cfg(test)]

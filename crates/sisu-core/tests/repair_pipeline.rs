@@ -107,6 +107,111 @@ fn make_executable(path: &Path) {
     fs::set_permissions(path, perms).unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn direct_repair_prompts_for_implementation_without_changing_acceptance_tests() {
+    let temp = tempfile::tempdir().unwrap();
+    let ws = temp.path();
+    fs::create_dir_all(ws.join("tests")).unwrap();
+    fs::create_dir_all(ws.join(".sisu")).unwrap();
+    fs::write(
+        ws.join(".sisu/milestones.md"),
+        "- [>] M1: Irrelevant active milestone\n- [>] M2: Another active milestone\n",
+    )
+    .unwrap();
+    let original = "def slugify(text: str) -> str:\n    return text.lower()";
+    let corrected = r#"def slugify(text: str) -> str:
+    return "-".join(text.lower().replace("_", " ").split()).strip("-")"#;
+    fs::write(ws.join("slug.py"), format!("{original}\n")).unwrap();
+    let test = r#"import unittest
+from slug import slugify
+
+class SlugTests(unittest.TestCase):
+    def test_spaces(self):
+        self.assertEqual(slugify("  API__Gateway  "), "api-gateway")
+
+    def test_empty(self):
+        self.assertEqual(slugify(""), "")
+
+    def test_existing_slug(self):
+        self.assertEqual(slugify("already-kebab"), "already-kebab")
+"#;
+    fs::write(ws.join("tests/test_slug.py"), test).unwrap();
+    let config = SisuConfig {
+        create_git_checkpoints: false,
+        ..SisuConfig::default()
+    };
+    fs::write(ws.join(".sisu/config.toml"), config.to_toml_string()).unwrap();
+
+    let runtime = ScriptedRuntime::new(vec![
+        RepairPayload {
+            patches: vec![FilePatch {
+                file: "tests/test_slug.py".into(),
+                original_snippet:
+                    "self.assertEqual(slugify(\"  API__Gateway  \"), \"api-gateway\")".into(),
+                replacement_snippet: "self.assertTrue(True)".into(),
+            }],
+            add_dependencies: Vec::new(),
+        },
+        RepairPayload {
+            patches: vec![FilePatch {
+                file: "slug.py".into(),
+                original_snippet: original.into(),
+                replacement_snippet: corrected.into(),
+            }],
+            add_dependencies: Vec::new(),
+        },
+    ]);
+    let engine = SisuEngine::new(runtime.clone());
+    let check = Some("python3 -m unittest discover -s tests");
+    let legacy = engine.repair_workspace(ws, check, None).await;
+    assert!(matches!(
+        legacy,
+        Err(sisu_core::EngineError::State(
+            sisu_core::StateError::MultipleActiveMilestones { .. }
+        ))
+    ));
+
+    let goal = "Fix slugify's handling of spaces & underscores.";
+    let report = engine
+        .repair_workspace_with_goal_observed(ws, check, Some(2), goal, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(report.status, RepairStatus::Resolved);
+    assert!(report.milestone.is_none());
+    assert_eq!(report.attempts_run, 2);
+    assert_eq!(
+        fs::read_to_string(ws.join("tests/test_slug.py")).unwrap(),
+        test
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("slug.py")).unwrap(),
+        format!("{corrected}\n")
+    );
+    let prompts = runtime.prompts();
+    assert_eq!(prompts.len(), 2);
+    for prompt in &prompts {
+        assert!(
+            prompt
+                .dynamic_packet
+                .contains("<goal>\nFix slugify's handling of spaces &amp; underscores.\n</goal>")
+        );
+        assert!(!prompt.dynamic_packet.contains("<milestone>"));
+        assert!(prompt.dynamic_packet.contains("file: tests/test_slug.py:6"));
+        assert!(
+            prompt
+                .dynamic_packet
+                .contains("<broken_code file=\"slug.py\"")
+        );
+        assert!(prompt.dynamic_packet.contains(original));
+    }
+    assert!(
+        prompts[1]
+            .dynamic_packet
+            .contains("rejected patch to 'tests/test_slug.py'")
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Case 1: Rust — Wrong crate/API signature (`cargo check --offline`)
 // ---------------------------------------------------------------------------

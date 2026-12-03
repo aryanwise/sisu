@@ -612,7 +612,7 @@ fn is_workspace_python_file(rel_or_abs: &Path, workspace: &Path) -> bool {
     }
 }
 
-fn looks_like_test_file(path: &Path) -> bool {
+pub(crate) fn looks_like_test_file(path: &Path) -> bool {
     let s = path.to_string_lossy().replace('\\', "/");
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     s.starts_with("tests/")
