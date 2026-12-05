@@ -31,6 +31,49 @@ impl ShadowGit {
         &self.git_dir
     }
 
+    /// Returns `true` if the bare shadow repo already exists on disk.
+    pub fn exists(&self) -> bool {
+        self.git_dir.join("HEAD").is_file()
+    }
+
+    /// Return the current short HEAD commit hash of `shadow.git`, if any commit exists.
+    pub fn head_commit(&self) -> Result<Option<String>> {
+        if !self.exists() {
+            return Ok(None);
+        }
+        let mut cmd = Command::new("git");
+        cmd.current_dir(&self.project_dir)
+            .env("GIT_DIR", &self.git_dir)
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .args(["rev-parse", "--short", "HEAD"]);
+        let output = cmd
+            .output()
+            .context("failed to execute git to inspect shadow.git HEAD")?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if sha.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(sha))
+        }
+    }
+
+    /// Reuse an existing `shadow.git` history if already initialized, or
+    /// bootstrap a fresh baseline snapshot otherwise.
+    ///
+    /// Returns `(short_head_sha, was_newly_initialized)`.
+    pub fn ensure_initialized(&self) -> Result<(String, bool)> {
+        if let Some(existing_head) = self.head_commit()? {
+            return Ok((existing_head, false));
+        }
+        let baseline = self.init_baseline()?;
+        Ok((baseline, true))
+    }
+
     /// Initialize `<project_root>/.sisu/shadow.git`, configure local Sisu
     /// identity + excludes, and create the `"sisu: baseline"` snapshot commit.
     ///

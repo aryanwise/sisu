@@ -43,6 +43,46 @@ impl ProjectLocation {
         std::fs::create_dir_all(&path)?;
         Ok(path)
     }
+
+    /// Resolve an existing project directory on disk into a `ProjectLocation`.
+    pub fn from_existing_dir(project_dir: impl AsRef<Path>) -> Result<Self> {
+        let expanded = expand_tilde(project_dir.as_ref())?;
+        if !expanded.exists() {
+            bail!("project directory does not exist: {}", expanded.display());
+        }
+        if !expanded.is_dir() {
+            bail!(
+                "project path is not a directory: {}",
+                expanded.display()
+            );
+        }
+
+        let canonical = std::fs::canonicalize(&expanded).with_context(|| {
+            format!("failed to resolve project path {}", expanded.display())
+        })?;
+
+        let project_name = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cannot determine project folder name from {}",
+                    canonical.display()
+                )
+            })?
+            .to_owned();
+        let base_dir = canonical
+            .parent()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cannot determine parent directory for {}",
+                    canonical.display()
+                )
+            })?
+            .to_path_buf();
+
+        Self::new(base_dir, project_name)
+    }
 }
 
 /// Ensure `<project_dir>/.gitignore` includes `.venv/` and `.sisu/`.

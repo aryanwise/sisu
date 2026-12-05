@@ -152,6 +152,50 @@ impl ModelSource {
             },
         }
     }
+
+    /// Reconstruct a `ModelSource` from a `.sisu/spec.toml` `model_source` value.
+    /// API keys are never persisted, so API sources load with `api_key: None`.
+    pub fn from_spec_label(label: &str) -> Result<Self> {
+        let trimmed = label.trim();
+        let (kind_and_provider, parsed_url) = match trimmed.split_once(" (") {
+            Some((head, rest)) => {
+                let url = rest
+                    .strip_suffix(')')
+                    .ok_or_else(|| anyhow::anyhow!("malformed model_source '{label}'"))?
+                    .trim();
+                (
+                    head.trim(),
+                    if url.is_empty() {
+                        None
+                    } else {
+                        Some(url.to_owned())
+                    },
+                )
+            }
+            None => (trimmed, None),
+        };
+
+        let (kind, provider_str) = kind_and_provider
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("invalid model_source '{label}' (expected 'local:<provider>' or 'api:<provider>')"))?;
+
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "local" => {
+                let provider: LocalProvider = provider_str.parse()?;
+                let base_url = parsed_url.filter(|u| u != provider.default_base_url());
+                Ok(Self::Local { provider, base_url })
+            }
+            "api" => {
+                let provider: ApiProvider = provider_str.parse()?;
+                Ok(Self::Api {
+                    provider,
+                    api_key: None,
+                    base_url: parsed_url,
+                })
+            }
+            other => bail!("unsupported model_source kind '{other}' in '{label}'"),
+        }
+    }
 }
 
 impl fmt::Debug for ModelSource {
@@ -384,5 +428,42 @@ mod tests {
         let model = cfg.build_completion_model().unwrap();
         assert_eq!(model.name(), "openai");
         assert_eq!(model.id(), Some("gpt-4o-mini"));
+    }
+
+    #[test]
+    fn round_trips_model_source_spec_labels() {
+        let local_default = ModelSource::Local {
+            provider: LocalProvider::Ollama,
+            base_url: None,
+        };
+        assert_eq!(
+            ModelSource::from_spec_label(&local_default.spec_label()).unwrap(),
+            local_default
+        );
+
+        let local_custom = ModelSource::Local {
+            provider: LocalProvider::LlamaCpp,
+            base_url: Some("http://127.0.0.1:9999/v1".to_owned()),
+        };
+        assert_eq!(
+            ModelSource::from_spec_label(&local_custom.spec_label()).unwrap(),
+            local_custom
+        );
+
+        let api_with_key = ModelSource::Api {
+            provider: ApiProvider::Anthropic,
+            api_key: Some("sk-should-drop".to_owned()),
+            base_url: Some("https://proxy.example/v1".to_owned()),
+        };
+        let label = api_with_key.spec_label();
+        assert!(!label.contains("sk-should-drop"));
+        assert_eq!(
+            ModelSource::from_spec_label(&label).unwrap(),
+            ModelSource::Api {
+                provider: ApiProvider::Anthropic,
+                api_key: None,
+                base_url: Some("https://proxy.example/v1".to_owned()),
+            }
+        );
     }
 }

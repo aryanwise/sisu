@@ -53,8 +53,33 @@ pub struct SisuDirReport {
     pub state_path: PathBuf,
 }
 
-/// Create `<project_dir>/.sisu/` and write typed `spec.toml` and `state.toml`.
-pub fn init_sisu_dir(project_dir: &Path, spec: &SisuSpec) -> Result<SisuDirReport> {
+/// Returns `true` if `<project_dir>/.sisu/spec.toml` already exists.
+pub fn has_sisu_spec(project_dir: &Path) -> bool {
+    project_dir.join(SISU_DIR_NAME).join(SPEC_FILE_NAME).is_file()
+}
+
+/// Load and parse `<project_dir>/.sisu/spec.toml`.
+pub fn load_workspace_spec(project_dir: &Path) -> Result<WorkspaceSpec> {
+    let spec_path = project_dir.join(SISU_DIR_NAME).join(SPEC_FILE_NAME);
+    let raw = std::fs::read_to_string(&spec_path)
+        .with_context(|| format!("failed to read {}", spec_path.display()))?;
+    toml::from_str(&raw).with_context(|| format!("failed to parse {}", spec_path.display()))
+}
+
+/// Load and parse `<project_dir>/.sisu/state.toml`, returning an empty state if
+/// the file does not yet exist.
+pub fn load_workspace_state(project_dir: &Path) -> Result<WorkspaceState> {
+    let state_path = project_dir.join(SISU_DIR_NAME).join(STATE_FILE_NAME);
+    if !state_path.exists() {
+        return Ok(WorkspaceState::default());
+    }
+    let raw = std::fs::read_to_string(&state_path)
+        .with_context(|| format!("failed to read {}", state_path.display()))?;
+    toml::from_str(&raw).with_context(|| format!("failed to parse {}", state_path.display()))
+}
+
+/// Write `<project_dir>/.sisu/spec.toml` from `spec` without touching `state.toml`.
+pub fn write_workspace_spec(project_dir: &Path, spec: &SisuSpec) -> Result<PathBuf> {
     let sisu_dir = project_dir.join(SISU_DIR_NAME);
     std::fs::create_dir_all(&sisu_dir)
         .with_context(|| format!("failed to create {}", sisu_dir.display()))?;
@@ -65,13 +90,22 @@ pub fn init_sisu_dir(project_dir: &Path, spec: &SisuSpec) -> Result<SisuDirRepor
     let spec_path = sisu_dir.join(SPEC_FILE_NAME);
     std::fs::write(&spec_path, spec_toml)
         .with_context(|| format!("failed to write {}", spec_path.display()))?;
+    Ok(spec_path)
+}
 
-    let workspace_state = WorkspaceState::default();
-    let state_toml = toml::to_string_pretty(&workspace_state)
-        .context("failed to serialize .sisu/state.toml")?;
-    let state_path = sisu_dir.join(STATE_FILE_NAME);
-    std::fs::write(&state_path, state_toml)
-        .with_context(|| format!("failed to write {}", state_path.display()))?;
+/// Create `<project_dir>/.sisu/` and write typed `spec.toml` and `state.toml`.
+/// Preserves an existing `state.toml` if one is already present.
+pub fn init_sisu_dir(project_dir: &Path, spec: &SisuSpec) -> Result<SisuDirReport> {
+    let spec_path = write_workspace_spec(project_dir, spec)?;
+    let state_path = project_dir.join(SISU_DIR_NAME).join(STATE_FILE_NAME);
+
+    if !state_path.exists() {
+        let workspace_state = WorkspaceState::default();
+        let state_toml = toml::to_string_pretty(&workspace_state)
+            .context("failed to serialize .sisu/state.toml")?;
+        std::fs::write(&state_path, state_toml)
+            .with_context(|| format!("failed to write {}", state_path.display()))?;
+    }
 
     Ok(SisuDirReport {
         spec_path,

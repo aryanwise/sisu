@@ -75,6 +75,35 @@ pub struct InitReport {
     pub executed_steps: Vec<String>,
 }
 
+/// Summary of existing manifests, dependency files, and isolated environment
+/// detected inside an already-created project directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvInspection {
+    pub has_manifest: bool,
+    pub has_isolated_env: bool,
+    pub detected_dep_files: Vec<String>,
+}
+
+/// Auto-detect a supported language (`Rust`, `TypeScript`, or `Python`) from
+/// standard manifest or virtual environment files inside `project_dir`.
+pub fn detect_language(project_dir: &Path) -> Option<Language> {
+    if project_dir.join("Cargo.toml").exists() {
+        return Some(Language::Rust);
+    }
+    if project_dir.join("tsconfig.json").exists() || project_dir.join("package.json").exists() {
+        return Some(Language::TypeScript);
+    }
+    if project_dir.join("pyproject.toml").exists()
+        || project_dir.join("requirements.txt").exists()
+        || project_dir.join("setup.py").exists()
+        || project_dir.join("Pipfile").exists()
+        || project_dir.join(".venv").is_dir()
+    {
+        return Some(Language::Python);
+    }
+    None
+}
+
 /// Language + isolated environment & initialization specification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LanguageConfig {
@@ -227,7 +256,53 @@ impl LanguageConfig {
         cmd
     }
 
+    /// Inspect an existing project directory for manifests, dependency files,
+    /// and its isolated environment without modifying anything on disk.
+    pub fn inspect_existing(&self, project_dir: &Path) -> EnvInspection {
+        let candidate_files: &[&str] = match self.language {
+            Language::Python => &[
+                "pyproject.toml",
+                "requirements.txt",
+                "setup.py",
+                "Pipfile",
+                "poetry.lock",
+                "uv.lock",
+            ],
+            Language::TypeScript => &[
+                "package.json",
+                "package-lock.json",
+                "pnpm-lock.yaml",
+                "yarn.lock",
+                "tsconfig.json",
+            ],
+            Language::Rust => &["Cargo.toml", "Cargo.lock"],
+        };
+
+        let detected_dep_files: Vec<String> = candidate_files
+            .iter()
+            .filter(|name| project_dir.join(name).exists())
+            .map(|name| (*name).to_owned())
+            .collect();
+
+        let has_manifest = match self.language {
+            Language::Python => !detected_dep_files.is_empty(),
+            Language::TypeScript => project_dir.join("package.json").exists(),
+            Language::Rust => project_dir.join("Cargo.toml").exists(),
+        };
+
+        let has_isolated_env = self.isolated_env_path(project_dir).is_dir();
+
+        EnvInspection {
+            has_manifest,
+            has_isolated_env,
+            detected_dep_files,
+        }
+    }
+
     /// Execute project folder initialization and isolated environment creation.
+    ///
+    /// Safe to run on an already-created project: existing manifests and
+    /// isolated environments/dependencies are preserved rather than overwritten.
     pub fn initialize_project(&self, project_dir: &Path) -> Result<InitReport> {
         std::fs::create_dir_all(project_dir).with_context(|| {
             format!(
@@ -237,7 +312,9 @@ impl LanguageConfig {
         })?;
 
         let mut executed_steps = Vec::new();
-        for step in self.init_steps(project_dir) {
+        let steps_to_run = self.resolve_init_steps(project_dir, &mut executed_steps);
+
+        for step in steps_to_run {
             let arg_refs: Vec<&str> = step.args.iter().map(String::as_str).collect();
             // For Python's first step (`python3 -m venv .venv`), the venv does not exist yet.
             let mut cmd = if self.language == Language::Python && step.program == "python3" {
@@ -281,6 +358,105 @@ impl LanguageConfig {
             isolated_env_dir: self.isolated_env_path(project_dir),
             executed_steps,
         })
+    }
+
+    fn resolve_init_steps(
+        &self,
+        project_dir: &Path,
+        skipped_notes: &mut Vec<String>,
+    ) -> Vec<InitStep> {
+        match self.language {
+            Language::Rust => {
+                if project_dir.join("Cargo.toml").exists() {
+                    skipped_notes
+                        .push("Reuse existing Cargo.toml (skipped cargo init)".to_owned());
+                    Vec::new()
+                } else {
+                    self.init_steps(project_dir)
+                }
+            }
+            Language::TypeScript => {
+                let has_pkg = project_dir.join("package.json").exists();
+                let has_node_modules = project_dir.join("node_modules").is_dir();
+                let has_tsconfig = project_dir.join("tsconfig.json").exists();
+
+                if !has_pkg {
+                    return self.init_steps(project_dir);
+                }
+
+                let mut steps = Vec::new();
+                skipped_notes.push("Reuse existing package.json (skipped npm init)".to_owned());
+
+                if has_node_modules {
+                    skipped_notes.push("Reuse existing node_modules dependencies".to_owned());
+                } else {
+                    steps.push(InitStep {
+                        description: "Install existing npm dependencies from package.json"
+                            .to_owned(),
+                        program: "npm".to_owned(),
+                        args: vec!["install".to_owned()],
+                    });
+                }
+
+                if has_tsconfig {
+                    skipped_notes.push("Reuse existing tsconfig.json".to_owned());
+                } else {
+                    steps.push(InitStep {
+                        description: "Generate tsconfig.json".to_owned(),
+                        program: "npx".to_owned(),
+                        args: vec!["tsc".to_owned(), "--init".to_owned()],
+                    });
+                }
+
+                steps
+            }
+            Language::Python => {
+                let venv_root = self.isolated_env_path(project_dir);
+                let pip = venv_bin_dir(&venv_root).join("pip");
+                let pytest_bin = venv_bin_dir(&venv_root)
+                    .join(if cfg!(windows) { "pytest.exe" } else { "pytest" });
+
+                let mut steps = Vec::new();
+                if venv_root.is_dir() {
+                    skipped_notes.push("Reuse existing Python .venv".to_owned());
+                } else {
+                    steps.push(InitStep {
+                        description: "Create isolated Python virtual environment (.venv)"
+                            .to_owned(),
+                        program: "python3".to_owned(),
+                        args: vec![
+                            "-m".to_owned(),
+                            "venv".to_owned(),
+                            self.isolated_env_dir.to_string_lossy().into_owned(),
+                        ],
+                    });
+                    if project_dir.join("requirements.txt").exists() {
+                        steps.push(InitStep {
+                            description: "Install existing requirements.txt inside .venv"
+                                .to_owned(),
+                            program: pip.to_string_lossy().into_owned(),
+                            args: vec![
+                                "install".to_owned(),
+                                "-r".to_owned(),
+                                "requirements.txt".to_owned(),
+                            ],
+                        });
+                    }
+                }
+
+                if pytest_bin.exists() {
+                    skipped_notes.push("Reuse existing pytest in .venv".to_owned());
+                } else {
+                    steps.push(InitStep {
+                        description: "Install pytest inside .venv".to_owned(),
+                        program: pip.to_string_lossy().into_owned(),
+                        args: vec!["install".to_owned(), "pytest".to_owned()],
+                    });
+                }
+
+                steps
+            }
+        }
     }
 }
 
@@ -355,5 +531,39 @@ mod tests {
         let ts = LanguageConfig::new(Language::TypeScript);
         assert_eq!(ts.init_tool, "npm");
         assert_eq!(ts.init_steps(Path::new("/tmp/ts"))[0].program, "npm");
+    }
+
+    #[test]
+    fn detects_existing_language_and_dependency_files() {
+        let base = std::env::temp_dir().join(format!("sisu-detect-lang-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let rs_dir = base.join("rs");
+        std::fs::create_dir_all(rs_dir.join("target")).unwrap();
+        std::fs::write(rs_dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        assert_eq!(detect_language(&rs_dir), Some(Language::Rust));
+        let rs_env = LanguageConfig::new(Language::Rust).inspect_existing(&rs_dir);
+        assert!(rs_env.has_manifest);
+        assert!(rs_env.has_isolated_env);
+        assert_eq!(rs_env.detected_dep_files, vec!["Cargo.toml"]);
+
+        let ts_dir = base.join("ts");
+        std::fs::create_dir_all(ts_dir.join("node_modules")).unwrap();
+        std::fs::write(ts_dir.join("package.json"), "{}").unwrap();
+        assert_eq!(detect_language(&ts_dir), Some(Language::TypeScript));
+        let ts_env = LanguageConfig::new(Language::TypeScript).inspect_existing(&ts_dir);
+        assert!(ts_env.has_manifest);
+        assert!(ts_env.has_isolated_env);
+
+        let py_dir = base.join("py");
+        std::fs::create_dir_all(py_dir.join(".venv")).unwrap();
+        std::fs::write(py_dir.join("requirements.txt"), "requests==2.32.0\n").unwrap();
+        assert_eq!(detect_language(&py_dir), Some(Language::Python));
+        let py_env = LanguageConfig::new(Language::Python).inspect_existing(&py_dir);
+        assert!(py_env.has_manifest);
+        assert!(py_env.has_isolated_env);
+        assert_eq!(py_env.detected_dep_files, vec!["requirements.txt"]);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
