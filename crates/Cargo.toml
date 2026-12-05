@@ -1,0 +1,13 @@
+[package]
+name = "sisu"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+rig = { version = "0.47.0", default-features = false, features = ["reqwest", "agent", "derive", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+toml = "1"
