@@ -1,14 +1,14 @@
 use std::fmt;
 use std::str::FromStr;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
 use rig::operation::Completion;
 use rig::providers::anthropic::AnthropicConfig;
 use rig::providers::gemini::GeminiConfig;
 use rig::providers::ollama::OllamaConfig;
-use rig::providers::openai::OpenAIConfig;
 use rig::providers::openai::wire::{LLAMACPP, OPENROUTER};
+use rig::providers::openai::OpenAIConfig;
 use rig::{Agent, AgentBuilder, DynModel};
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +32,7 @@ impl LocalProvider {
 
     pub fn default_model(self) -> &'static str {
         match self {
+            ///TODO: make choosing model dynamic
             Self::Ollama => "qwen2.5-coder:7b",
             Self::LlamaCpp => "local-model",
         }
@@ -175,9 +176,11 @@ impl ModelSource {
             None => (trimmed, None),
         };
 
-        let (kind, provider_str) = kind_and_provider
-            .split_once(':')
-            .ok_or_else(|| anyhow::anyhow!("invalid model_source '{label}' (expected 'local:<provider>' or 'api:<provider>')"))?;
+        let (kind, provider_str) = kind_and_provider.split_once(':').ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid model_source '{label}' (expected 'local:<provider>' or 'api:<provider>')"
+            )
+        })?;
 
         match kind.trim().to_ascii_lowercase().as_str() {
             "local" => {
@@ -310,9 +313,8 @@ impl ModelConfig {
                 ApiProvider::OpenAI => {
                     let mut cfg = match api_key {
                         Some(key) => OpenAIConfig::new(key.as_str()),
-                        None => OpenAIConfig::from_env().context(
-                            "missing OPENAI_API_KEY (set env var or pass --api-key)",
-                        )?,
+                        None => OpenAIConfig::from_env()
+                            .context("missing OPENAI_API_KEY (set env var or pass --api-key)")?,
                     };
                     if let Some(url) = base_url {
                         cfg = cfg.with_base_url(url);
@@ -322,9 +324,8 @@ impl ModelConfig {
                 ApiProvider::Anthropic => {
                     let mut cfg = match api_key {
                         Some(key) => AnthropicConfig::new(key.as_str()),
-                        None => AnthropicConfig::from_env().context(
-                            "missing ANTHROPIC_API_KEY (set env var or pass --api-key)",
-                        )?,
+                        None => AnthropicConfig::from_env()
+                            .context("missing ANTHROPIC_API_KEY (set env var or pass --api-key)")?,
                     };
                     if let Some(url) = base_url {
                         cfg = cfg.with_base_url(url);
@@ -334,9 +335,8 @@ impl ModelConfig {
                 ApiProvider::Gemini => {
                     let mut cfg = match api_key {
                         Some(key) => GeminiConfig::new(key.as_str()),
-                        None => GeminiConfig::from_env().context(
-                            "missing GEMINI_API_KEY (set env var or pass --api-key)",
-                        )?,
+                        None => GeminiConfig::from_env()
+                            .context("missing GEMINI_API_KEY (set env var or pass --api-key)")?,
                     };
                     if let Some(url) = base_url {
                         cfg = cfg.with_base_url(url);

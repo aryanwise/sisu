@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 
 use crate::sisu_specs::workspace_state::SISU_DIR_NAME;
 
@@ -176,7 +176,8 @@ mod tests {
 
     #[test]
     fn initializes_isolated_shadow_git_and_excludes_internal_dirs() {
-        let root = std::env::temp_dir().join(format!("sisu-shadow-git-test-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("sisu-shadow-git-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".sisu")).unwrap();
         std::fs::create_dir_all(root.join(".venv")).unwrap();

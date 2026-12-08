@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::sisu_specs::SisuSpec;
 use crate::sisu_specs::language_config::Language;
 use crate::sisu_specs::mode_config::ExecutionMode;
+use crate::sisu_specs::SisuSpec;
 
 pub const SISU_DIR_NAME: &str = ".sisu";
 pub const SPEC_FILE_NAME: &str = "spec.toml";
@@ -55,7 +55,10 @@ pub struct SisuDirReport {
 
 /// Returns `true` if `<project_dir>/.sisu/spec.toml` already exists.
 pub fn has_sisu_spec(project_dir: &Path) -> bool {
-    project_dir.join(SISU_DIR_NAME).join(SPEC_FILE_NAME).is_file()
+    project_dir
+        .join(SISU_DIR_NAME)
+        .join(SPEC_FILE_NAME)
+        .is_file()
 }
 
 /// Load and parse `<project_dir>/.sisu/spec.toml`.
@@ -122,10 +125,8 @@ mod tests {
 
     #[test]
     fn writes_parseable_spec_and_state_toml_without_leaking_secrets() {
-        let root = std::env::temp_dir().join(format!(
-            "sisu-workspace-state-test-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("sisu-workspace-state-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let project_dir = root.join("demo");
         std::fs::create_dir_all(&project_dir).unwrap();

@@ -9,7 +9,7 @@ pub mod workspace_state;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{bail, Result};
 use rig::Agent;
 
 pub use language_config::{EnvInspection, Language, LanguageConfig};
@@ -123,9 +123,10 @@ impl SisuSpec {
         let mut lang_report = self.language.initialize_project(&project_dir)?;
 
         let gitignore_path = location::ensure_minimal_gitignore(&project_dir)?;
-        lang_report
-            .executed_steps
-            .push(format!("Ensure minimal .gitignore -> {}", gitignore_path.display()));
+        lang_report.executed_steps.push(format!(
+            "Ensure minimal .gitignore -> {}",
+            gitignore_path.display()
+        ));
 
         let sisu_dir = workspace_state::init_sisu_dir(&project_dir, self)?;
         lang_report.executed_steps.push(format!(
@@ -249,7 +250,10 @@ fn load_existing_sisu_workspace(
         p
     } else {
         let p = sisu_dir.join(workspace_state::SPEC_FILE_NAME);
-        steps.push(format!("Loaded existing .sisu/spec.toml -> {}", p.display()));
+        steps.push(format!(
+            "Loaded existing .sisu/spec.toml -> {}",
+            p.display()
+        ));
         p
     };
     let state_path = sisu_dir.join(workspace_state::STATE_FILE_NAME);
@@ -450,7 +454,8 @@ mod tests {
 
     #[test]
     fn attaches_existing_non_sisu_project_without_touching_deps_or_gitignore_entries() {
-        let base = std::env::temp_dir().join(format!("sisu-attach-existing-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("sisu-attach-existing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let project_dir = base.join("user-ts-app");
         std::fs::create_dir_all(project_dir.join("node_modules/chalk")).unwrap();
@@ -475,8 +480,14 @@ mod tests {
         assert_eq!(loaded.spec.language.language, Language::TypeScript);
         assert!(loaded.env.has_manifest);
         assert!(loaded.env.has_isolated_env);
-        assert!(loaded.env.detected_dep_files.contains(&"package.json".to_owned()));
-        assert!(loaded.env.detected_dep_files.contains(&"tsconfig.json".to_owned()));
+        assert!(loaded
+            .env
+            .detected_dep_files
+            .contains(&"package.json".to_owned()));
+        assert!(loaded
+            .env
+            .detected_dep_files
+            .contains(&"tsconfig.json".to_owned()));
         assert!(project_dir.join("node_modules/chalk").is_dir());
         assert_eq!(
             std::fs::read_to_string(project_dir.join(".gitignore")).unwrap(),
