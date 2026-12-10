@@ -2,3 +2,4 @@ target/
 crates/reference_codes
 .DS_Store
 doc/
+data/

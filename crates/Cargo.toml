@@ -3,11 +3,28 @@ name = "sisu"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["ts-python", "ts-typescript", "ts-rust"]
+ts-python = ["dep:tree-sitter-python"]
+ts-typescript = ["dep:tree-sitter-typescript"]
+ts-rust = ["dep:tree-sitter-rust"]
+
 [dependencies]
 anyhow = "1"
+chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
+hex = "0.4"
 rig = { version = "0.47.0", default-features = false, features = ["reqwest", "agent", "derive", "rustls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tantivy = "0.27.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 toml = "1"
+tree-sitter = "0.25"
+tree-sitter-python = { version = "0.23", optional = true }
+tree-sitter-rust = { version = "0.23", optional = true }
+tree-sitter-typescript = { version = "0.23", optional = true }
+zstd = "0.13"
