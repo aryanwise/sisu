@@ -1,5 +1,6 @@
 use crate::sisu_specs::language_config::Language;
 use crate::sisu_specs::mode_config::ExecutionMode;
+use crate::sisu_specs::shards::FrameworkSpec;
 
 /// Base system prompt shared across all sisu tasks.
 pub const BASE_SYSTEM_PROMPT: &str = "\
@@ -49,6 +50,25 @@ pub fn build_system_prompt(mode: ExecutionMode, language: Language) -> String {
     )
 }
 
+/// Builds the full system prompt including the selected framework/version and its
+/// local shard identifier when a framework is configured.
+pub fn build_system_prompt_with_framework(
+    mode: ExecutionMode,
+    language: Language,
+    framework: Option<&FrameworkSpec>,
+) -> String {
+    let base = build_system_prompt(mode, language);
+    match framework {
+        Some(fw) => format!(
+            "{base}\n\nFramework: {} {} (shard: {}). Rely on verified APIs and local shard knowledge for this framework version rather than guessing.",
+            fw.name,
+            fw.version,
+            fw.shard_id(language)
+        ),
+        None => base,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,5 +80,14 @@ mod tests {
         assert!(prompt.contains("Mode: BUILD."));
         assert!(prompt.contains(".venv"));
         assert!(prompt.contains("pytest"));
+    }
+
+    #[test]
+    fn system_prompt_includes_framework_and_shard_id_when_selected() {
+        let fw = FrameworkSpec::new("pydantic", "2.14.4").unwrap();
+        let prompt =
+            build_system_prompt_with_framework(ExecutionMode::Build, Language::Python, Some(&fw));
+        assert!(prompt.contains("Framework: pydantic 2.14"));
+        assert!(prompt.contains("python_pydantic_2_14"));
     }
 }
