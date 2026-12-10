@@ -4,21 +4,33 @@ pub mod mode_config;
 pub mod models_config;
 pub mod prompts;
 pub mod shadow_git;
+pub mod shards;
+pub mod sisu_home;
 pub mod workspace_state;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use rig::Agent;
 
-pub use language_config::{EnvInspection, Language, LanguageConfig};
+pub use language_config::{
+    DetectedDependency, EnvInspection, Language, LanguageConfig, detect_dependencies,
+};
 pub use location::ProjectLocation;
 pub use mode_config::{ExecutionMode, ModeConfig};
 pub use models_config::{ApiProvider, LocalProvider, ModelConfig, ModelSource};
-pub use prompts::build_system_prompt;
-pub use shadow_git::ShadowGit;
-pub use workspace_state::WorkspaceState;
+pub use prompts::{build_system_prompt, build_system_prompt_with_framework};
+pub use shadow_git::{ShadowDiff, ShadowGit};
+pub use shards::{
+    AvailableShard, DependencyShardStatus, FrameworkSpec, ShardMatchOutcome, ShardUnpackStatus,
+    normalize_shard_id,
+};
+pub use sisu_home::{
+    CredentialSource, CredentialsStore, GlobalConfig, ProviderAuthStatus, ResolvedCredential,
+    SisuHome, SisuHomeInitReport,
+};
+pub use workspace_state::{MilestoneRecord, MilestoneStatus, WorkspaceSpec, WorkspaceState};
 
 /// Optional overrides applied when loading an existing workspace.
 #[derive(Debug, Default, Clone)]
@@ -26,8 +38,11 @@ pub struct LoadOverrides {
     pub model: Option<ModelConfig>,
     pub api_key: Option<String>,
     pub language: Option<Language>,
+    pub framework: Option<FrameworkSpec>,
+    pub shards_dir: Option<PathBuf>,
     pub mode: Option<ExecutionMode>,
     pub user_prompt: Option<String>,
+    pub verify_cmds: Option<Vec<String>>,
     pub temperature: Option<f64>,
     pub max_tokens: Option<u64>,
 }
@@ -59,24 +74,38 @@ pub struct LoadedWorkspace {
     pub spec: SisuSpec,
     pub state: WorkspaceState,
     pub env: EnvInspection,
+    pub sisu_home_dir: PathBuf,
     pub gitignore_path: PathBuf,
     pub spec_path: PathBuf,
     pub state_path: PathBuf,
+    pub shards_dir: PathBuf,
+    pub shard_status: ShardUnpackStatus,
+    pub active_shard_ids: Vec<String>,
+    pub dependency_matches: Vec<DependencyShardStatus>,
+    pub unpacked_shards: Vec<ShardUnpackStatus>,
     pub shadow_git_dir: PathBuf,
     pub shadow_head: String,
+    pub shadow_clean: bool,
     pub steps: Vec<String>,
 }
 
 /// Complete summary of workspace initialization steps and bootstrapped paths.
 #[derive(Debug, Clone)]
 pub struct WorkspaceInitReport {
+    pub sisu_home_dir: PathBuf,
     pub project_dir: PathBuf,
     pub isolated_env_dir: PathBuf,
     pub gitignore_path: PathBuf,
     pub spec_path: PathBuf,
     pub state_path: PathBuf,
+    pub shards_dir: PathBuf,
+    pub shard_status: ShardUnpackStatus,
+    pub active_shard_ids: Vec<String>,
+    pub dependency_matches: Vec<DependencyShardStatus>,
+    pub unpacked_shards: Vec<ShardUnpackStatus>,
     pub shadow_git_dir: PathBuf,
     pub baseline_commit: String,
+    pub baseline_clean: bool,
     pub executed_steps: Vec<String>,
 }
 
@@ -97,7 +126,11 @@ impl SisuSpec {
         language: LanguageConfig,
         mode: ModeConfig,
     ) -> Self {
-        let system_prompt = build_system_prompt(mode.mode, language.language);
+        let system_prompt = build_system_prompt_with_framework(
+            mode.mode,
+            language.language,
+            language.framework.as_ref(),
+        );
         Self {
             location,
             model,
@@ -107,81 +140,144 @@ impl SisuSpec {
         }
     }
 
-    /// Instantiate the configured `rig::Agent` with this spec's system prompt.
+    /// Instantiate the configured `rig::Agent` with this spec's system prompt,
+    /// loading API credentials from inline override, env vars, or global
+    /// `~/.sisu/credentials.toml`.
+    #[allow(dead_code)]
     pub fn build_agent(&self) -> Result<Agent> {
         self.model.build_agent(&self.system_prompt)
     }
 
-    /// Bootstrap the target workspace in strict order:
-    /// 1. Ensure project directory exists
-    /// 2. Run language/isolated-env initialization (`cargo`, `pytest`/`.venv`, or `npm`)
-    /// 3. Ensure minimal `.gitignore` (`.venv/` and `.sisu/`)
-    /// 4. Write `.sisu/spec.toml` and `.sisu/state.toml`
-    /// 5. Initialize isolated `.sisu/shadow.git` and create `"sisu: baseline"` commit
+    /// Instantiate the configured `rig::Agent` using an explicit [`SisuHome`].
+    pub fn build_agent_with_home(&self, home: &SisuHome) -> Result<Agent> {
+        self.model.build_agent_with_home(&self.system_prompt, home)
+    }
+
+    /// Bootstrap the target workspace using the default global [`SisuHome`]
+    /// (`$SISU_HOME` or `~/.sisu`).
+    #[allow(dead_code)]
     pub fn initialize_workspace(&self) -> Result<WorkspaceInitReport> {
+        let home = SisuHome::resolve()?;
+        self.initialize_workspace_with_home(&home, None)
+    }
+
+    /// Bootstrap the target workspace in strict order:
+    /// 1. Ensure global Sisu home (`~/.sisu/` or `$SISU_HOME/`) is initialized
+    /// 2. Ensure project directory exists
+    /// 3. Run language/isolated-env initialization (`cargo`, `pytest`/`.venv`, or `npm`)
+    /// 4. Ensure minimal `.gitignore` (`.venv/` and `.sisu/`)
+    /// 5. Write `.sisu/spec.toml`, `.sisu/state.toml`, and create `.sisu/shards/`
+    /// 6. Unpack ONLY the needed framework shard into `.sisu/shards/`
+    /// 7. Initialize isolated `.sisu/shadow.git` and take a clean `"sisu: baseline"` snapshot
+    pub fn initialize_workspace_with_home(
+        &self,
+        home: &SisuHome,
+        extra_shards_dir: Option<&Path>,
+    ) -> Result<WorkspaceInitReport> {
+        let mut executed_steps = Vec::new();
+
+        let home_report = home.ensure_initialized()?;
+        executed_steps.push(format!(
+            "Ensure global Sisu home -> {}",
+            home_report.root.display()
+        ));
+
         let project_dir = self.location.ensure_exists()?;
-        let mut lang_report = self.language.initialize_project(&project_dir)?;
+        let lang_report = self.language.initialize_project(&project_dir)?;
+        executed_steps.extend(lang_report.executed_steps);
 
         let gitignore_path = location::ensure_minimal_gitignore(&project_dir)?;
-        lang_report.executed_steps.push(format!(
+        executed_steps.push(format!(
             "Ensure minimal .gitignore -> {}",
             gitignore_path.display()
         ));
 
         let sisu_dir = workspace_state::init_sisu_dir(&project_dir, self)?;
-        lang_report.executed_steps.push(format!(
-            "Write Sisu workspace files -> {}, {}",
+        executed_steps.push(format!(
+            "Write Sisu workspace files -> {}, {}, {}",
             sisu_dir.spec_path.display(),
-            sisu_dir.state_path.display()
+            sisu_dir.state_path.display(),
+            sisu_dir.shards_dir.display()
         ));
+
+        let search_dirs = home.shard_search_dirs(extra_shards_dir);
+        let (shard_status, active_shard_ids, dependency_matches, unpacked_shards) =
+            resolve_and_unpack_shards(
+                &project_dir,
+                &self.language,
+                &search_dirs,
+                &mut executed_steps,
+            )?;
+
+        // Persist canonical active shard IDs (explicit or auto-detected) into `.sisu/spec.toml`.
+        sync_active_shard_ids(&project_dir, &active_shard_ids)?;
 
         let shadow_git = ShadowGit::new(&project_dir);
         let (baseline_commit, newly_created) = shadow_git.ensure_initialized()?;
+        let baseline_clean = shadow_git.is_clean()?;
         let shadow_step = if newly_created {
             format!(
-                "Initialize shadow.git baseline ({baseline_commit}) -> {}",
+                "Initialize shadow.git baseline ({baseline_commit}, clean: {baseline_clean}) -> {}",
                 shadow_git.git_dir().display()
             )
         } else {
             format!(
-                "Reuse existing shadow.git history ({baseline_commit}) -> {}",
+                "Reuse existing shadow.git history ({baseline_commit}, clean: {baseline_clean}) -> {}",
                 shadow_git.git_dir().display()
             )
         };
-        lang_report.executed_steps.push(shadow_step);
+        executed_steps.push(shadow_step);
 
         Ok(WorkspaceInitReport {
+            sisu_home_dir: home_report.root,
             project_dir: lang_report.project_dir,
             isolated_env_dir: lang_report.isolated_env_dir,
             gitignore_path,
             spec_path: sisu_dir.spec_path,
             state_path: sisu_dir.state_path,
+            shards_dir: sisu_dir.shards_dir,
+            shard_status,
+            active_shard_ids,
+            dependency_matches,
+            unpacked_shards,
             shadow_git_dir: shadow_git.git_dir().to_path_buf(),
             baseline_commit,
-            executed_steps: lang_report.executed_steps,
+            baseline_clean,
+            executed_steps,
         })
     }
 
     /// Load an already-created project from `project_dir`, reusing its existing
-    /// manifests, dependencies, isolated environment, `.sisu/state.toml`, and
-    /// `.sisu/shadow.git` history.
+    /// manifests, dependencies, isolated environment, `.sisu/state.toml`,
+    /// `.sisu/shards/`, and `.sisu/shadow.git` history.
     ///
     /// - If `<project_dir>/.sisu/spec.toml` exists, resumes the Sisu workspace
     ///   (applying any explicit `overrides` while preserving `state.toml`).
     /// - If `<project_dir>` is an existing non-Sisu project, detects its language
     ///   and dependencies, preserves existing manifests/env, and attaches `.sisu/`
     ///   + `shadow.git` cleanly.
+    #[allow(dead_code)]
     pub fn load_workspace(
         project_dir: impl AsRef<Path>,
         overrides: LoadOverrides,
+    ) -> Result<LoadedWorkspace> {
+        let home = SisuHome::resolve()?;
+        Self::load_workspace_with_home(project_dir, overrides, &home)
+    }
+
+    /// Load an existing project using an explicit global [`SisuHome`].
+    pub fn load_workspace_with_home(
+        project_dir: impl AsRef<Path>,
+        overrides: LoadOverrides,
+        home: &SisuHome,
     ) -> Result<LoadedWorkspace> {
         let location = ProjectLocation::from_existing_dir(project_dir)?;
         let resolved_dir = location.project_path();
 
         if workspace_state::has_sisu_spec(&resolved_dir) {
-            load_existing_sisu_workspace(location, overrides)
+            load_existing_sisu_workspace(location, overrides, home)
         } else {
-            attach_existing_project(location, overrides)
+            attach_existing_project(location, overrides, home)
         }
     }
 }
@@ -189,13 +285,27 @@ impl SisuSpec {
 fn load_existing_sisu_workspace(
     location: ProjectLocation,
     overrides: LoadOverrides,
+    home: &SisuHome,
 ) -> Result<LoadedWorkspace> {
+    let home_report = home.ensure_initialized()?;
     let project_dir = location.project_path();
     let saved_spec = workspace_state::load_workspace_spec(&project_dir)?;
     let state = workspace_state::load_workspace_state(&project_dir)?;
 
     let language_choice = overrides.language.unwrap_or(saved_spec.language);
-    let language = LanguageConfig::new(language_choice);
+    let framework_choice = match overrides.framework.clone() {
+        Some(fw) => Some(fw),
+        None => saved_spec.framework_spec()?,
+    };
+    let mut language =
+        LanguageConfig::new(language_choice).with_optional_framework(framework_choice);
+    if let Some(cmds) = overrides.verify_cmds.clone().filter(|c| !c.is_empty()) {
+        language = language.with_verify_commands(cmds);
+    } else if !saved_spec.verify_cmds.is_empty() {
+        language = language.with_verify_commands(saved_spec.verify_cmds.clone());
+    } else if !saved_spec.verify_cmd.trim().is_empty() {
+        language = language.with_verify_commands(vec![saved_spec.verify_cmd.clone()]);
+    }
 
     let mode_choice = overrides.mode.unwrap_or(saved_spec.mode);
     let prompt_text = overrides
@@ -224,7 +334,10 @@ fn load_existing_sisu_workspace(
     }
 
     let spec = SisuSpec::new(location, model, language, mode);
-    let mut steps = Vec::new();
+    let mut steps = vec![format!(
+        "Ensure global Sisu home -> {}",
+        home_report.root.display()
+    )];
 
     // Reuse existing manifests & dependencies; only bootstrap missing isolated env pieces.
     let lang_report = spec.language.initialize_project(&project_dir)?;
@@ -238,8 +351,10 @@ fn load_existing_sisu_workspace(
 
     let spec_changed = overrides.model.is_some()
         || overrides.language.is_some()
+        || overrides.framework.is_some()
         || overrides.mode.is_some()
-        || overrides.user_prompt.is_some();
+        || overrides.user_prompt.is_some()
+        || overrides.verify_cmds.as_ref().is_some_and(|c| !c.is_empty());
     let sisu_dir = project_dir.join(workspace_state::SISU_DIR_NAME);
     let spec_path = if spec_changed {
         let p = workspace_state::write_workspace_spec(&project_dir, &spec)?;
@@ -261,16 +376,23 @@ fn load_existing_sisu_workspace(
         let _ = workspace_state::init_sisu_dir(&project_dir, &spec)?;
     }
 
+    let shards_dir = shards::project_shards_dir(&project_dir);
+    let search_dirs = home.shard_search_dirs(overrides.shards_dir.as_deref());
+    let (shard_status, active_shard_ids, dependency_matches, unpacked_shards) =
+        resolve_and_unpack_shards(&project_dir, &spec.language, &search_dirs, &mut steps)?;
+    sync_active_shard_ids(&project_dir, &active_shard_ids)?;
+
     let shadow_git = ShadowGit::new(&project_dir);
     let (shadow_head, newly_created) = shadow_git.ensure_initialized()?;
+    let shadow_clean = shadow_git.is_clean()?;
     steps.push(if newly_created {
         format!(
-            "Initialized missing shadow.git baseline ({shadow_head}) -> {}",
+            "Initialized missing shadow.git baseline ({shadow_head}, clean: {shadow_clean}) -> {}",
             shadow_git.git_dir().display()
         )
     } else {
         format!(
-            "Reused existing shadow.git history ({shadow_head}) -> {}",
+            "Reused existing shadow.git history ({shadow_head}, clean: {shadow_clean}) -> {}",
             shadow_git.git_dir().display()
         )
     });
@@ -282,11 +404,18 @@ fn load_existing_sisu_workspace(
         spec,
         state,
         env,
+        sisu_home_dir: home_report.root,
         gitignore_path,
         spec_path,
         state_path,
+        shards_dir,
+        shard_status,
+        active_shard_ids,
+        dependency_matches,
+        unpacked_shards,
         shadow_git_dir: shadow_git.git_dir().to_path_buf(),
         shadow_head,
+        shadow_clean,
         steps,
     })
 }
@@ -294,6 +423,7 @@ fn load_existing_sisu_workspace(
 fn attach_existing_project(
     location: ProjectLocation,
     overrides: LoadOverrides,
+    home: &SisuHome,
 ) -> Result<LoadedWorkspace> {
     let project_dir = location.project_path();
     let language_choice = match overrides
@@ -306,7 +436,11 @@ fn attach_existing_project(
             project_dir.display()
         ),
     };
-    let language = LanguageConfig::new(language_choice);
+    let mut language =
+        LanguageConfig::new(language_choice).with_optional_framework(overrides.framework);
+    if let Some(cmds) = overrides.verify_cmds.filter(|c| !c.is_empty()) {
+        language = language.with_verify_commands(cmds);
+    }
 
     let prompt_text = match overrides.user_prompt {
         Some(p) => p,
@@ -335,7 +469,7 @@ fn attach_existing_project(
     }
 
     let spec = SisuSpec::new(location, model, language, mode);
-    let init_report = spec.initialize_workspace()?;
+    let init_report = spec.initialize_workspace_with_home(home, overrides.shards_dir.as_deref())?;
     let state = workspace_state::load_workspace_state(&project_dir)?;
     let env = spec.language.inspect_existing(&project_dir);
 
@@ -344,13 +478,104 @@ fn attach_existing_project(
         spec,
         state,
         env,
+        sisu_home_dir: init_report.sisu_home_dir,
         gitignore_path: init_report.gitignore_path,
         spec_path: init_report.spec_path,
         state_path: init_report.state_path,
+        shards_dir: init_report.shards_dir,
+        shard_status: init_report.shard_status,
+        active_shard_ids: init_report.active_shard_ids,
+        dependency_matches: init_report.dependency_matches,
+        unpacked_shards: init_report.unpacked_shards,
         shadow_git_dir: init_report.shadow_git_dir,
         shadow_head: init_report.baseline_commit,
+        shadow_clean: init_report.baseline_clean,
         steps: init_report.executed_steps,
     })
+}
+
+fn sync_active_shard_ids(project_dir: &Path, active_shard_ids: &[String]) -> Result<()> {
+    let mut ws_spec = workspace_state::load_workspace_spec(project_dir)?;
+    let mut normalized: Vec<String> = active_shard_ids
+        .iter()
+        .map(|id| shards::normalize_shard_id(id))
+        .filter(|id| !id.is_empty())
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    if ws_spec.active_shard_ids != normalized {
+        ws_spec.active_shard_ids = normalized;
+        workspace_state::write_workspace_spec_record(project_dir, &ws_spec)?;
+    }
+    Ok(())
+}
+
+fn resolve_and_unpack_shards(
+    project_dir: &Path,
+    language: &LanguageConfig,
+    search_dirs: &[PathBuf],
+    steps: &mut Vec<String>,
+) -> Result<(
+    ShardUnpackStatus,
+    Vec<String>,
+    Vec<DependencyShardStatus>,
+    Vec<ShardUnpackStatus>,
+)> {
+    // Explicit --framework selection takes priority over manifest auto-detection.
+    if let Some(framework) = language.framework.as_ref() {
+        let status = shards::ensure_project_shard(
+            project_dir,
+            language.language,
+            Some(framework),
+            search_dirs,
+        )?;
+        steps.push(format!("Framework shard -> {status}"));
+        let active_ids = vec![framework.shard_id(language.language)];
+        let unpacked = vec![status.clone()];
+        return Ok((status, active_ids, Vec::new(), unpacked));
+    }
+
+    // No explicit framework: dynamically detect dependencies from project manifests
+    // and match against available local shards without hardcoding any framework.
+    let detected = language.detect_dependencies(project_dir);
+    let (matches, unpacked_shards) = shards::ensure_detected_project_shards(
+        project_dir,
+        language.language,
+        &detected,
+        search_dirs,
+    )?;
+
+    let mut active_ids = Vec::new();
+    for item in &matches {
+        match &item.outcome {
+            ShardMatchOutcome::Matched(shard_id) => {
+                active_ids.push(shards::normalize_shard_id(shard_id));
+                steps.push(format!(
+                    "Detected dependency '{}' ({}) -> Matched({shard_id})",
+                    item.dependency.name, item.dependency.source_file
+                ));
+            }
+            ShardMatchOutcome::Unmatched(warning) => {
+                steps.push(format!("Shard warning -> {warning}"));
+            }
+        }
+    }
+    active_ids.sort();
+    active_ids.dedup();
+
+    for status in &unpacked_shards {
+        steps.push(format!("Framework shard -> {status}"));
+    }
+
+    let primary_status = unpacked_shards
+        .first()
+        .cloned()
+        .unwrap_or(ShardUnpackStatus::NotRequested);
+    if matches.is_empty() {
+        steps.push(format!("Framework shard -> {primary_status}"));
+    }
+
+    Ok((primary_status, active_ids, matches, unpacked_shards))
 }
 
 impl fmt::Display for SisuSpec {
@@ -363,6 +588,13 @@ impl fmt::Display for SisuSpec {
         writeln!(f, "Location      : {}", self.location)?;
         writeln!(f, "Model         : {}", self.model)?;
         writeln!(f, "Language      : {}", self.language)?;
+        if let Some(fw) = &self.language.framework {
+            writeln!(
+                f,
+                "Framework     : {fw} (shard: {})",
+                fw.shard_id(self.language.language)
+            )?;
+        }
         writeln!(
             f,
             "Isolated Env  : {}",
@@ -400,6 +632,7 @@ mod tests {
     fn loads_existing_sisu_project_and_preserves_state_deps_and_shadow_git() {
         let base = std::env::temp_dir().join(format!("sisu-load-existing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
+        let home = SisuHome::from_dir(base.join("sisu-home")).unwrap();
         let project_dir = base.join("existing-rs");
         std::fs::create_dir_all(project_dir.join("src")).unwrap();
 
@@ -421,12 +654,16 @@ mod tests {
             LanguageConfig::new(Language::Rust),
             ModeConfig::new(ExecutionMode::Build, "add json output").unwrap(),
         );
-        let init_report = initial_spec.initialize_workspace().unwrap();
+        let init_report = initial_spec
+            .initialize_workspace_with_home(&home, None)
+            .unwrap();
+        assert!(init_report.baseline_clean);
 
         // Simulate prior execution state in .sisu/state.toml.
         let saved_state = WorkspaceState {
             completed_steps: vec!["step 1: added serde derive".to_owned()],
             failed_hashes: vec!["deadbeef".to_owned()],
+            ..Default::default()
         };
         std::fs::write(
             &init_report.state_path,
@@ -434,13 +671,16 @@ mod tests {
         )
         .unwrap();
 
-        let loaded = SisuSpec::load_workspace(&project_dir, LoadOverrides::default()).unwrap();
+        let loaded =
+            SisuSpec::load_workspace_with_home(&project_dir, LoadOverrides::default(), &home)
+                .unwrap();
         assert_eq!(loaded.origin, WorkspaceOrigin::ExistingSisu);
         assert_eq!(loaded.spec.mode.user_prompt, "add json output");
         assert_eq!(loaded.spec.language.language, Language::Rust);
         assert_eq!(loaded.spec.model.model_name, "qwen2.5-coder:7b");
         assert_eq!(loaded.state, saved_state);
         assert_eq!(loaded.shadow_head, init_report.baseline_commit);
+        assert!(loaded.shadow_clean);
         assert!(loaded.env.has_manifest);
         assert_eq!(loaded.env.detected_dep_files, vec!["Cargo.toml"]);
         assert_eq!(
@@ -457,6 +697,7 @@ mod tests {
         let base =
             std::env::temp_dir().join(format!("sisu-attach-existing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
+        let home = SisuHome::from_dir(base.join("sisu-home")).unwrap();
         let project_dir = base.join("user-ts-app");
         std::fs::create_dir_all(project_dir.join("node_modules/chalk")).unwrap();
         std::fs::write(
@@ -467,12 +708,13 @@ mod tests {
         std::fs::write(project_dir.join("tsconfig.json"), "{}").unwrap();
         std::fs::write(project_dir.join(".gitignore"), "dist/\n").unwrap();
 
-        let loaded = SisuSpec::load_workspace(
+        let loaded = SisuSpec::load_workspace_with_home(
             &project_dir,
             LoadOverrides {
                 user_prompt: Some("add cli flags".to_owned()),
                 ..Default::default()
             },
+            &home,
         )
         .unwrap();
 
@@ -495,8 +737,264 @@ mod tests {
         );
         assert!(project_dir.join(".sisu/spec.toml").is_file());
         assert!(project_dir.join(".sisu/state.toml").is_file());
+        assert!(project_dir.join(".sisu/shards").is_dir());
         assert!(project_dir.join(".sisu/shadow.git/HEAD").is_file());
+        assert!(loaded.shadow_clean);
         assert!(!project_dir.join(".git").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn full_bootstrap_loads_global_credentials_unpacks_only_needed_shard_and_takes_clean_baseline() {
+        let base =
+            std::env::temp_dir().join(format!("sisu-full-bootstrap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = SisuHome::from_dir(base.join("global-sisu-home")).unwrap();
+        home.ensure_initialized().unwrap();
+
+        // 1. Store API key in global ~/.sisu/credentials.toml (never in project files).
+        let secret_key = "sk-ant-global-secret-never-in-project";
+        home.set_api_key(ApiProvider::Anthropic, secret_key, None)
+            .unwrap();
+
+        // 2. Populate global ~/.sisu/shards/ with multiple compressed .tar.zst shards.
+        let axum_src = base.join("pack-src-axum");
+        std::fs::create_dir_all(&axum_src).unwrap();
+        std::fs::write(
+            axum_src.join("meta.json"),
+            r#"{"language":"rust","framework":"axum","version":"0.8"}"#,
+        )
+        .unwrap();
+        shards::pack_shard_archive(
+            &axum_src,
+            &home.shards_dir().join("rust_axum_0_8.tar.zst"),
+        )
+        .unwrap();
+
+        let pydantic_src = base.join("pack-src-pydantic");
+        std::fs::create_dir_all(&pydantic_src).unwrap();
+        std::fs::write(pydantic_src.join("meta.json"), r#"{"framework":"pydantic"}"#).unwrap();
+        shards::pack_shard_archive(
+            &pydantic_src,
+            &home.shards_dir().join("python_pydantic_2_14.tar.zst"),
+        )
+        .unwrap();
+
+        // 3. Configure project: folder, Rust + axum 0.8.1, API Anthropic model, and goal.
+        let project_dir = base.join("axum-api");
+        std::fs::create_dir_all(project_dir.join("src")).unwrap();
+        std::fs::write(
+            project_dir.join("Cargo.toml"),
+            "[package]\nname = \"axum-api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(project_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let framework = FrameworkSpec::new("axum", "0.8.1").unwrap();
+        let spec = SisuSpec::new(
+            ProjectLocation::new(&base, "axum-api").unwrap(),
+            ModelConfig::new(
+                ModelSource::Api {
+                    provider: ApiProvider::Anthropic,
+                    api_key: None,
+                    base_url: None,
+                },
+                "claude-sonnet-4-6",
+            )
+            .unwrap(),
+            LanguageConfig::new(Language::Rust).with_framework(framework),
+            ModeConfig::new(ExecutionMode::Build, "build a healthcheck route").unwrap(),
+        );
+
+        // Agent builds cleanly using global credentials.toml.
+        let _agent = spec.build_agent_with_home(&home).unwrap();
+
+        // Initialize workspace.
+        let report = spec.initialize_workspace_with_home(&home, None).unwrap();
+        assert!(report.baseline_clean);
+        assert!(report.spec_path.is_file());
+        assert!(report.state_path.is_file());
+        assert!(report.shards_dir.is_dir());
+        assert!(report.shadow_git_dir.join("HEAD").is_file());
+
+        // Only rust_axum_0_8 was unpacked into .sisu/shards/ (python_pydantic_2_14 was NOT).
+        assert_eq!(
+            shards::list_unpacked_shards(&project_dir).unwrap(),
+            vec!["rust_axum_0_8".to_owned()]
+        );
+        assert!(matches!(
+            report.shard_status,
+            ShardUnpackStatus::Unpacked {
+                ref shard_id,
+                files_extracted: 1,
+                ..
+            } if shard_id == "rust_axum_0_8"
+        ));
+
+        // Verify secret NEVER appears anywhere in project files (.sisu/spec.toml or state.toml).
+        let raw_spec = std::fs::read_to_string(&report.spec_path).unwrap();
+        let raw_state = std::fs::read_to_string(&report.state_path).unwrap();
+        assert!(!raw_spec.contains(secret_key));
+        assert!(!raw_state.contains(secret_key));
+        assert!(raw_spec.contains("framework = \"axum\""));
+        assert!(raw_spec.contains("framework_version = \"0.8\""));
+        assert!(raw_spec.contains("shard_id = \"rust_axum_0_8\""));
+
+        // Reloading restores framework/version, reuses the unpacked shard, and keeps clean baseline.
+        let reloaded =
+            SisuSpec::load_workspace_with_home(&project_dir, LoadOverrides::default(), &home)
+                .unwrap();
+        assert_eq!(reloaded.origin, WorkspaceOrigin::ExistingSisu);
+        assert_eq!(
+            reloaded.spec.language.shard_id().as_deref(),
+            Some("rust_axum_0_8")
+        );
+        assert!(matches!(
+            reloaded.shard_status,
+            ShardUnpackStatus::AlreadyUnpacked { ref shard_id, .. }
+            if shard_id == "rust_axum_0_8"
+        ));
+        assert_eq!(reloaded.shadow_head, report.baseline_commit);
+        assert!(reloaded.shadow_clean);
+        let _reloaded_agent = reloaded.spec.build_agent_with_home(&home).unwrap();
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shadow_git_baseline_does_not_touch_existing_user_git_repo() {
+        let base =
+            std::env::temp_dir().join(format!("sisu-user-git-preserved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = SisuHome::from_dir(base.join("sisu-home")).unwrap();
+        let project_dir = base.join("existing-git-rs");
+        std::fs::create_dir_all(project_dir.join("src")).unwrap();
+        std::fs::write(
+            project_dir.join("Cargo.toml"),
+            "[package]\nname = \"existing-git-rs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(project_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        // Initialize a real user `.git` repository with one commit.
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&project_dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run(&["init"]);
+        run(&["config", "user.name", "User"]);
+        run(&["config", "user.email", "user@example.com"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        run(&["add", "-A"]);
+        run(&["commit", "-m", "user initial commit"]);
+        let user_head_before = run(&["rev-parse", "HEAD"]);
+
+        let loaded = SisuSpec::load_workspace_with_home(
+            &project_dir,
+            LoadOverrides {
+                user_prompt: Some("add tests".to_owned()),
+                ..Default::default()
+            },
+            &home,
+        )
+        .unwrap();
+
+        assert!(loaded.shadow_clean);
+        let user_head_after = run(&["rev-parse", "HEAD"]);
+        assert_eq!(user_head_before, user_head_after);
+        let user_last_msg = run(&["log", "-1", "--format=%s"]);
+        assert_eq!(user_last_msg, "user initial commit");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auto_detects_manifest_dependencies_and_matches_shards_non_fatally() {
+        let base = std::env::temp_dir().join(format!(
+            "sisu-auto-detect-shards-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = SisuHome::from_dir(base.join("sisu-home")).unwrap();
+        home.ensure_initialized().unwrap();
+
+        // Populate ONLY one shard archive (rust_axum_0_8) in global shards dir.
+        let axum_src = base.join("axum-src");
+        std::fs::create_dir_all(&axum_src).unwrap();
+        std::fs::write(axum_src.join("meta.json"), r#"{"framework":"axum"}"#).unwrap();
+        shards::pack_shard_archive(
+            &axum_src,
+            &home.shards_dir().join("rust_axum_0_8.tar.zst"),
+        )
+        .unwrap();
+
+        // Create a Rust project declaring both `axum` (available shard) and `serde` (missing shard).
+        let project_dir = base.join("auto-rs");
+        std::fs::create_dir_all(project_dir.join("src")).unwrap();
+        std::fs::write(
+            project_dir.join("Cargo.toml"),
+            r#"
+[package]
+name = "auto-rs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = "0.8.1"
+serde = "1.0.210"
+"#,
+        )
+        .unwrap();
+        std::fs::write(project_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        // Attach WITHOUT specifying --framework: must dynamically match axum and warn on serde.
+        let loaded = SisuSpec::load_workspace_with_home(
+            &project_dir,
+            LoadOverrides {
+                user_prompt: Some("add health route".to_owned()),
+                ..Default::default()
+            },
+            &home,
+        )
+        .unwrap();
+
+        assert_eq!(loaded.origin, WorkspaceOrigin::AttachedExisting);
+        assert!(loaded.shadow_clean);
+        assert_eq!(loaded.dependency_matches.len(), 2);
+
+        let axum_match = loaded
+            .dependency_matches
+            .iter()
+            .find(|m| m.dependency.name == "axum")
+            .unwrap();
+        assert_eq!(
+            axum_match.outcome,
+            ShardMatchOutcome::Matched("rust_axum_0_8".to_owned())
+        );
+
+        let serde_match = loaded
+            .dependency_matches
+            .iter()
+            .find(|m| m.dependency.name == "serde")
+            .unwrap();
+        assert!(matches!(serde_match.outcome, ShardMatchOutcome::Unmatched(_)));
+
+        // Only rust_axum_0_8 was unpacked; missing serde shard did not fail setup.
+        assert_eq!(
+            shards::list_unpacked_shards(&project_dir).unwrap(),
+            vec!["rust_axum_0_8".to_owned()]
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

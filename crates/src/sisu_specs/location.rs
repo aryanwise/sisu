@@ -157,7 +157,7 @@ fn validate_project_name(name: &str) -> Result<()> {
     }
 }
 
-fn expand_tilde(path: &Path) -> Result<PathBuf> {
+pub(crate) fn expand_tilde(path: &Path) -> Result<PathBuf> {
     let raw = path.to_string_lossy();
     if raw == "~" {
         return dirs::home_dir().ok_or_else(|| anyhow::anyhow!("could not resolve home directory"));

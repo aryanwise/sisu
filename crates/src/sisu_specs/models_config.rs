@@ -1,7 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Result, bail};
 use clap::ValueEnum;
 use rig::operation::Completion;
 use rig::providers::anthropic::AnthropicConfig;
@@ -12,6 +12,8 @@ use rig::providers::openai::OpenAIConfig;
 use rig::{Agent, AgentBuilder, DynModel};
 use serde::{Deserialize, Serialize};
 
+use crate::sisu_specs::sisu_home::{CredentialSource, SisuHome};
+
 /// Supported local model runtimes (backed by `rig` providers).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -20,6 +22,8 @@ pub enum LocalProvider {
     Ollama,
     #[value(name = "llamacpp", alias = "llama.cpp")]
     LlamaCpp,
+    #[value(name = "openai-compat", alias = "openai_compat", alias = "vllm", alias = "lmstudio")]
+    OpenAiCompat,
 }
 
 impl LocalProvider {
@@ -27,14 +31,16 @@ impl LocalProvider {
         match self {
             Self::Ollama => "http://localhost:11434",
             Self::LlamaCpp => "http://localhost:8080/v1",
+            Self::OpenAiCompat => "http://localhost:11434/v1",
         }
     }
 
     pub fn default_model(self) -> &'static str {
         match self {
-            ///TODO: make choosing model dynamic
+            //TODO: make choosing model dynamic
             Self::Ollama => "qwen2.5-coder:7b",
             Self::LlamaCpp => "local-model",
+            Self::OpenAiCompat => "qwen2.5-coder:7b",
         }
     }
 }
@@ -44,6 +50,7 @@ impl fmt::Display for LocalProvider {
         match self {
             Self::Ollama => write!(f, "ollama"),
             Self::LlamaCpp => write!(f, "llamacpp"),
+            Self::OpenAiCompat => write!(f, "openai-compat"),
         }
     }
 }
@@ -55,7 +62,12 @@ impl FromStr for LocalProvider {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "ollama" => Ok(Self::Ollama),
             "llamacpp" | "llama.cpp" | "llama_cpp" => Ok(Self::LlamaCpp),
-            other => bail!("unsupported local provider '{other}' (supported: ollama, llamacpp)"),
+            "openai-compat" | "openai_compat" | "openai-compatible" | "vllm" | "lmstudio" => {
+                Ok(Self::OpenAiCompat)
+            }
+            other => bail!(
+                "unsupported local provider '{other}' (supported: ollama, llamacpp, openai-compat)"
+            ),
         }
     }
 }
@@ -72,6 +84,23 @@ pub enum ApiProvider {
 }
 
 impl ApiProvider {
+    pub const ALL: [Self; 4] = [
+        Self::OpenAI,
+        Self::Anthropic,
+        Self::Gemini,
+        Self::OpenRouter,
+    ];
+
+    /// Lowercase provider key used in `~/.sisu/credentials.toml` (`[providers.<key>]`).
+    pub fn key_name(self) -> &'static str {
+        match self {
+            Self::OpenAI => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::OpenRouter => "openrouter",
+        }
+    }
+
     pub fn api_key_env(self) -> &'static str {
         match self {
             Self::OpenAI => "OPENAI_API_KEY",
@@ -240,7 +269,7 @@ impl fmt::Display for ModelSource {
                 let auth = if api_key.is_some() {
                     "inline api_key".to_owned()
                 } else {
-                    format!("env:{}", provider.api_key_env())
+                    format!("env:{} or ~/.sisu/credentials.toml", provider.api_key_env())
                 };
                 match base_url {
                     Some(url) => write!(f, "API ({provider}, {auth}, base_url: {url})"),
@@ -284,84 +313,135 @@ impl ModelConfig {
         self
     }
 
-    /// Build a type-erased `rig::DynModel<Completion>` for the configured local
-    /// or API provider.
-    pub fn build_completion_model(&self) -> Result<DynModel<Completion>> {
+    /// Inspect where API credentials will be loaded from without returning the secret.
+    /// Returns `Ok(None)` for local models.
+    pub fn resolve_credential_source(&self, home: &SisuHome) -> Result<Option<CredentialSource>> {
         match &self.source {
-            ModelSource::Local { provider, base_url } => match provider {
-                LocalProvider::Ollama => {
-                    let mut cfg = OllamaConfig::from_env().unwrap_or_else(|_| OllamaConfig::new());
-                    if let Some(url) = base_url {
-                        cfg = cfg.with_base_url(url);
-                    }
-                    Ok(cfg.client().completion(&self.model_name).erase())
-                }
-                LocalProvider::LlamaCpp => {
-                    let mut cfg = OpenAIConfig::from_env_with(&LLAMACPP)
-                        .unwrap_or_else(|_| OpenAIConfig::with_key(&LLAMACPP, ""));
-                    if let Some(url) = base_url {
-                        cfg = cfg.with_base_url(url);
-                    }
-                    Ok(cfg.client().chat(&self.model_name).erase())
-                }
-            },
+            ModelSource::Local { .. } => Ok(None),
             ModelSource::Api {
                 provider,
                 api_key,
                 base_url,
-            } => match provider {
-                ApiProvider::OpenAI => {
-                    let mut cfg = match api_key {
-                        Some(key) => OpenAIConfig::new(key.as_str()),
-                        None => OpenAIConfig::from_env()
-                            .context("missing OPENAI_API_KEY (set env var or pass --api-key)")?,
-                    };
-                    if let Some(url) = base_url {
-                        cfg = cfg.with_base_url(url);
+            } => {
+                let resolved = home.resolve_api_key(
+                    *provider,
+                    api_key.as_deref(),
+                    base_url.as_deref(),
+                )?;
+                Ok(Some(resolved.source))
+            }
+        }
+    }
+
+    /// Build a type-erased `rig::DynModel<Completion>` for the configured local
+    /// or API provider using the default global `SisuHome` (`$SISU_HOME` or `~/.sisu`).
+    #[allow(dead_code)]
+    pub fn build_completion_model(&self) -> Result<DynModel<Completion>> {
+        match &self.source {
+            ModelSource::Local { .. } => self.build_local_completion_model(),
+            ModelSource::Api { .. } => {
+                let home = SisuHome::resolve()?;
+                self.build_completion_model_with_home(&home)
+            }
+        }
+    }
+
+    /// Build a type-erased `rig::DynModel<Completion>` resolving API keys from
+    /// inline override -> env var -> `<home>/credentials.toml`.
+    pub fn build_completion_model_with_home(&self, home: &SisuHome) -> Result<DynModel<Completion>> {
+        match &self.source {
+            ModelSource::Local { .. } => self.build_local_completion_model(),
+            ModelSource::Api {
+                provider,
+                api_key,
+                base_url,
+            } => {
+                let resolved = home.resolve_api_key(
+                    *provider,
+                    api_key.as_deref(),
+                    base_url.as_deref(),
+                )?;
+                let effective_url = resolved.base_url.as_deref();
+
+                match provider {
+                    ApiProvider::OpenAI => {
+                        let mut cfg = OpenAIConfig::new(resolved.api_key.as_str());
+                        if let Some(url) = effective_url {
+                            cfg = cfg.with_base_url(url);
+                        }
+                        Ok(cfg.client().completion(&self.model_name).erase())
                     }
-                    Ok(cfg.client().completion(&self.model_name).erase())
-                }
-                ApiProvider::Anthropic => {
-                    let mut cfg = match api_key {
-                        Some(key) => AnthropicConfig::new(key.as_str()),
-                        None => AnthropicConfig::from_env()
-                            .context("missing ANTHROPIC_API_KEY (set env var or pass --api-key)")?,
-                    };
-                    if let Some(url) = base_url {
-                        cfg = cfg.with_base_url(url);
+                    ApiProvider::Anthropic => {
+                        let mut cfg = AnthropicConfig::new(resolved.api_key.as_str());
+                        if let Some(url) = effective_url {
+                            cfg = cfg.with_base_url(url);
+                        }
+                        Ok(cfg.client().completion(&self.model_name).erase())
                     }
-                    Ok(cfg.client().completion(&self.model_name).erase())
-                }
-                ApiProvider::Gemini => {
-                    let mut cfg = match api_key {
-                        Some(key) => GeminiConfig::new(key.as_str()),
-                        None => GeminiConfig::from_env()
-                            .context("missing GEMINI_API_KEY (set env var or pass --api-key)")?,
-                    };
-                    if let Some(url) = base_url {
-                        cfg = cfg.with_base_url(url);
+                    ApiProvider::Gemini => {
+                        let mut cfg = GeminiConfig::new(resolved.api_key.as_str());
+                        if let Some(url) = effective_url {
+                            cfg = cfg.with_base_url(url);
+                        }
+                        Ok(cfg.client().completion(&self.model_name).erase())
                     }
-                    Ok(cfg.client().completion(&self.model_name).erase())
-                }
-                ApiProvider::OpenRouter => {
-                    let mut cfg = match api_key {
-                        Some(key) => OpenAIConfig::with_key(&OPENROUTER, key.as_str()),
-                        None => OpenAIConfig::from_env_with(&OPENROUTER).context(
-                            "missing OPENROUTER_API_KEY (set env var or pass --api-key)",
-                        )?,
-                    };
-                    if let Some(url) = base_url {
-                        cfg = cfg.with_base_url(url);
+                    ApiProvider::OpenRouter => {
+                        let mut cfg =
+                            OpenAIConfig::with_key(&OPENROUTER, resolved.api_key.as_str());
+                        if let Some(url) = effective_url {
+                            cfg = cfg.with_base_url(url);
+                        }
+                        Ok(cfg.client().chat(&self.model_name).erase())
                     }
-                    Ok(cfg.client().chat(&self.model_name).erase())
                 }
-            },
+            }
+        }
+    }
+
+    fn build_local_completion_model(&self) -> Result<DynModel<Completion>> {
+        let ModelSource::Local { provider, base_url } = &self.source else {
+            unreachable!()
+        };
+        match provider {
+            LocalProvider::Ollama => {
+                let mut cfg = OllamaConfig::from_env().unwrap_or_else(|_| OllamaConfig::new());
+                if let Some(url) = base_url {
+                    cfg = cfg.with_base_url(url);
+                }
+                Ok(cfg.client().completion(&self.model_name).erase())
+            }
+            LocalProvider::LlamaCpp => {
+                let mut cfg = OpenAIConfig::from_env_with(&LLAMACPP)
+                    .unwrap_or_else(|_| OpenAIConfig::with_key(&LLAMACPP, ""));
+                if let Some(url) = base_url {
+                    cfg = cfg.with_base_url(url);
+                }
+                Ok(cfg.client().chat(&self.model_name).erase())
+            }
+            LocalProvider::OpenAiCompat => {
+                let url = base_url
+                    .as_deref()
+                    .unwrap_or_else(|| LocalProvider::OpenAiCompat.default_base_url());
+                let cfg = OpenAIConfig::with_key(&LLAMACPP, "local").with_base_url(url);
+                Ok(cfg.client().chat(&self.model_name).erase())
+            }
         }
     }
 
     /// Build a configured `rig::Agent` with the given system prompt preamble.
+    #[allow(dead_code)]
     pub fn build_agent(&self, system_prompt: &str) -> Result<Agent> {
         let model = self.build_completion_model()?;
+        Ok(self.finish_agent_builder(model, system_prompt))
+    }
+
+    /// Build a configured `rig::Agent` resolving API credentials via `home`.
+    pub fn build_agent_with_home(&self, system_prompt: &str, home: &SisuHome) -> Result<Agent> {
+        let model = self.build_completion_model_with_home(home)?;
+        Ok(self.finish_agent_builder(model, system_prompt))
+    }
+
+    fn finish_agent_builder(&self, model: DynModel<Completion>, system_prompt: &str) -> Agent {
         let mut builder = AgentBuilder::new(model).preamble(system_prompt);
 
         if let Some(temp) = self.temperature {
@@ -371,7 +451,7 @@ impl ModelConfig {
             builder = builder.max_tokens(max_tokens);
         }
 
-        Ok(builder.build())
+        builder.build()
     }
 }
 
@@ -465,5 +545,41 @@ mod tests {
                 base_url: Some("https://proxy.example/v1".to_owned()),
             }
         );
+    }
+
+    #[test]
+    fn builds_api_model_and_agent_from_global_credentials_toml() {
+        let dir = std::env::temp_dir().join(format!(
+            "sisu-model-global-creds-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = SisuHome::from_dir(&dir).unwrap();
+        home.set_api_key(ApiProvider::OpenRouter, "sk-or-test-from-home", None)
+            .unwrap();
+
+        let cfg = ModelConfig::new(
+            ModelSource::Api {
+                provider: ApiProvider::OpenRouter,
+                api_key: None,
+                base_url: None,
+            },
+            "qwen/qwen-2.5-coder-32b-instruct",
+        )
+        .unwrap();
+
+        let source = cfg.resolve_credential_source(&home).unwrap().unwrap();
+        if std::env::var(ApiProvider::OpenRouter.api_key_env()).is_err() {
+            assert_eq!(
+                source,
+                CredentialSource::GlobalCredentialsFile(home.credentials_path())
+            );
+        }
+
+        let model = cfg.build_completion_model_with_home(&home).unwrap();
+        assert_eq!(model.id(), Some("qwen/qwen-2.5-coder-32b-instruct"));
+        let _agent = cfg.build_agent_with_home("You are sisu.", &home).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

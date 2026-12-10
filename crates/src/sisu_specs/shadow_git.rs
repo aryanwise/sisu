@@ -9,6 +9,15 @@ pub const SHADOW_GIT_DIR_NAME: &str = "shadow.git";
 const BASELINE_COMMIT_MSG: &str = "sisu: baseline";
 const SHADOW_EXCLUDES: [&str; 4] = [".sisu/", ".venv/", "target/", "node_modules/"];
 
+/// Summary of changed and newly added non-excluded workspace files relative to
+/// a previous `shadow.git` checkpoint commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowDiff {
+    pub base_ref: String,
+    pub changed_files: Vec<String>,
+    pub has_changes: bool,
+}
+
 /// Isolated bare Git repository at `<project_root>/.sisu/shadow.git` used for
 /// local snapshots without touching `<project_root>/.git` or remote repos.
 #[derive(Debug, Clone)]
@@ -74,6 +83,17 @@ impl ShadowGit {
         Ok((baseline, true))
     }
 
+    /// Returns `true` if the project working tree has no tracked or untracked
+    /// changes relative to the current `shadow.git` `HEAD` (ignoring excluded
+    /// paths like `.sisu/`, `.venv/`, `target/`, and `node_modules/`).
+    pub fn is_clean(&self) -> Result<bool> {
+        let out = self.run_git_worktree(
+            &["status", "--porcelain"],
+            "check shadow.git working tree cleanliness",
+        )?;
+        Ok(out.stdout.is_empty())
+    }
+
     /// Initialize `<project_root>/.sisu/shadow.git`, configure local Sisu
     /// identity + excludes, and create the `"sisu: baseline"` snapshot commit.
     ///
@@ -130,6 +150,173 @@ impl ShadowGit {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     }
 
+    /// Stage all non-excluded workspace changes and create a checkpoint snapshot
+    /// commit inside `.sisu/shadow.git`. Never touches `<project_root>/.git`.
+    ///
+    /// Returns the short commit hash of the created snapshot.
+    pub fn snapshot(&self, message: &str) -> Result<String> {
+        let msg = message.trim();
+        if msg.is_empty() {
+            bail!("shadow.git snapshot message cannot be empty");
+        }
+        if !self.exists() {
+            bail!(
+                "shadow.git is not initialized at {} (call init_baseline first)",
+                self.git_dir.display()
+            );
+        }
+
+        self.run_git_worktree(&["add", "-A"], "stage workspace changes for snapshot")?;
+        self.run_git_worktree(
+            &["commit", "--allow-empty", "-m", msg],
+            "create checkpoint snapshot commit in shadow.git",
+        )?;
+
+        let out = self.run_git_dir_only(
+            &["rev-parse", "--short", "HEAD"],
+            "read shadow.git snapshot commit hash",
+        )?;
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    /// Roll the project working tree back to a previous `shadow.git` commit/ref
+    /// (`git reset --hard <target_ref>` + `git clean -fd`).
+    ///
+    /// Uses `git clean -fd` (without `-x`) so excluded internal/env paths
+    /// (`.sisu/`, `.venv/`, `target/`, `node_modules/`) and any user `.git/`
+    /// repository are strictly preserved.
+    ///
+    /// Returns the short commit hash that `HEAD` now points to.
+    pub fn rollback(&self, target_ref: &str) -> Result<String> {
+        let target = target_ref.trim();
+        if target.is_empty() {
+            bail!("shadow.git rollback target commit/ref cannot be empty");
+        }
+        if !self.exists() {
+            bail!(
+                "shadow.git is not initialized at {}",
+                self.git_dir.display()
+            );
+        }
+
+        // Validate commit ref exists BEFORE touching the working tree.
+        let verify_arg = format!("{target}^{{commit}}");
+        self.run_git_dir_only(
+            &["rev-parse", "--verify", "--quiet", &verify_arg],
+            &format!("verify shadow.git rollback target '{target}'"),
+        )?;
+
+        self.run_git_worktree(
+            &["reset", "--hard", target],
+            &format!("reset workspace to shadow.git ref '{target}'"),
+        )?;
+        self.run_git_worktree(
+            &["clean", "-fd"],
+            "clean untracked non-excluded files during shadow.git rollback",
+        )?;
+
+        let out = self.run_git_dir_only(
+            &["rev-parse", "--short", "HEAD"],
+            "read shadow.git HEAD after rollback",
+        )?;
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    /// Inspect tracked modifications/deletions AND newly created untracked
+    /// non-excluded files in `<project_root>` compared against `base_ref`.
+    pub fn diff_summary_from(&self, base_ref: &str) -> Result<ShadowDiff> {
+        let base = base_ref.trim();
+        if base.is_empty() {
+            bail!("shadow.git diff base_ref cannot be empty");
+        }
+        if !self.exists() {
+            bail!("shadow.git is not initialized at {}", self.git_dir.display());
+        }
+
+        let mut files = std::collections::BTreeSet::new();
+
+        // 1. Modified / added / deleted tracked files relative to `base_ref`.
+        let tracked_out = self.run_git_worktree(
+            &["diff", "--name-only", base],
+            &format!("diff tracked files against shadow.git ref '{base}'"),
+        )?;
+        for line in String::from_utf8_lossy(&tracked_out.stdout).lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                files.insert(trimmed.to_owned());
+            }
+        }
+
+        // 2. Newly created untracked files (strictly respecting info/exclude & .gitignore).
+        let untracked_out = self.run_git_worktree(
+            &["ls-files", "--others", "--exclude-standard"],
+            "list untracked non-excluded files in shadow.git worktree",
+        )?;
+        for line in String::from_utf8_lossy(&untracked_out.stdout).lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                files.insert(trimmed.to_owned());
+            }
+        }
+
+        let changed_files: Vec<String> = files.into_iter().collect();
+        let has_changes = !changed_files.is_empty();
+        Ok(ShadowDiff {
+            base_ref: base.to_owned(),
+            changed_files,
+            has_changes,
+        })
+    }
+
+    /// Return a size-bounded unified diff patch against `base_ref` (including
+    /// previews of newly added untracked files) for inspection by `judge/`.
+    pub fn diff_patch_from(&self, base_ref: &str, max_bytes: usize) -> Result<String> {
+        let summary = self.diff_summary_from(base_ref)?;
+        if !summary.has_changes {
+            return Ok(String::new());
+        }
+
+        let mut patch = String::new();
+        let tracked_diff = self.run_git_worktree(
+            &["diff", "--no-color", base_ref],
+            &format!("generate unified diff against shadow.git ref '{base_ref}'"),
+        )?;
+        patch.push_str(&String::from_utf8_lossy(&tracked_diff.stdout));
+
+        // Append newly added untracked files (which `git diff <base>` omits).
+        let untracked_out = self.run_git_worktree(
+            &["ls-files", "--others", "--exclude-standard"],
+            "list untracked files for diff patch",
+        )?;
+        for rel in String::from_utf8_lossy(&untracked_out.stdout).lines() {
+            let rel = rel.trim();
+            if rel.is_empty() || patch.len() >= max_bytes {
+                continue;
+            }
+            if let Ok(content) = std::fs::read_to_string(self.project_dir.join(rel)) {
+                patch.push_str(&format!("\n--- /dev/null\n+++ b/{rel}\n"));
+                for line in content.lines() {
+                    patch.push('+');
+                    patch.push_str(line);
+                    patch.push('\n');
+                    if patch.len() >= max_bytes {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if patch.len() > max_bytes {
+            let mut end = max_bytes;
+            while end > 0 && !patch.is_char_boundary(end) {
+                end -= 1;
+            }
+            patch.truncate(end);
+            patch.push_str("\n... [diff truncated]\n");
+        }
+        Ok(patch)
+    }
+
     fn run_git_dir_only(&self, args: &[&str], context: &str) -> Result<Output> {
         let mut cmd = Command::new("git");
         cmd.current_dir(&self.project_dir)
@@ -179,7 +366,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("sisu-shadow-git-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".sisu")).unwrap();
+        std::fs::create_dir_all(root.join(".sisu/shards/python_pydantic_2_14")).unwrap();
         std::fs::create_dir_all(root.join(".venv")).unwrap();
         std::fs::create_dir_all(root.join("target")).unwrap();
         std::fs::create_dir_all(root.join("node_modules")).unwrap();
@@ -187,6 +374,11 @@ mod tests {
         std::fs::write(root.join(".gitignore"), ".venv/\n.sisu/\n").unwrap();
         std::fs::write(root.join("main.py"), "print('hi')\n").unwrap();
         std::fs::write(root.join(".sisu/spec.toml"), "goal = 'test'\n").unwrap();
+        std::fs::write(
+            root.join(".sisu/shards/python_pydantic_2_14/meta.json"),
+            "{}",
+        )
+        .unwrap();
         std::fs::write(root.join(".venv/ignore.txt"), "x").unwrap();
         std::fs::write(root.join("target/ignore.bin"), "x").unwrap();
         std::fs::write(root.join("node_modules/ignore.js"), "x").unwrap();
@@ -194,6 +386,7 @@ mod tests {
         let shadow = ShadowGit::new(&root);
         let sha = shadow.init_baseline().unwrap();
         assert!(!sha.is_empty());
+        assert!(shadow.is_clean().unwrap());
 
         // Project root must NOT get a `.git` folder.
         assert!(!root.join(".git").exists());
@@ -225,6 +418,90 @@ mod tests {
         assert!(!files.iter().any(|f| f.starts_with(".venv/")));
         assert!(!files.iter().any(|f| f.starts_with("target/")));
         assert!(!files.iter().any(|f| f.starts_with("node_modules/")));
+
+        // Modifying a workspace source file makes the shadow tree dirty.
+        std::fs::write(root.join("main.py"), "print('changed')\n").unwrap();
+        assert!(!shadow.is_clean().unwrap());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snapshot_and_rollback_restore_workspace_and_preserve_excluded_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "sisu-shadow-rollback-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".sisu/shards/python_pydantic_2_14")).unwrap();
+        std::fs::create_dir_all(root.join(".venv")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+
+        std::fs::write(root.join(".gitignore"), ".venv/\n.sisu/\n").unwrap();
+        std::fs::write(root.join("main.py"), "v1 = True\n").unwrap();
+        std::fs::write(root.join("helper.py"), "def helper(): return 1\n").unwrap();
+        std::fs::write(root.join(".sisu/spec.toml"), "goal = 'test'\n").unwrap();
+        std::fs::write(
+            root.join(".sisu/shards/python_pydantic_2_14/meta.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::write(root.join(".venv/keep.txt"), "venv").unwrap();
+        std::fs::write(root.join("target/keep.bin"), "target").unwrap();
+        std::fs::write(root.join("node_modules/keep.js"), "nm").unwrap();
+
+        let shadow = ShadowGit::new(&root);
+        let baseline = shadow.init_baseline().unwrap();
+
+        // Advance workspace and take milestone checkpoint snapshot.
+        std::fs::write(root.join("main.py"), "v2 = True\n").unwrap();
+        let checkpoint = shadow.snapshot("sisu: milestone m1").unwrap();
+        assert_ne!(checkpoint, baseline);
+        assert!(shadow.is_clean().unwrap());
+
+        // Simulate a failed attempt: modify tracked file, delete tracked file, add untracked dir/file.
+        std::fs::write(root.join("main.py"), "broken syntax ???\n").unwrap();
+        std::fs::remove_file(root.join("helper.py")).unwrap();
+        std::fs::create_dir_all(root.join("bad_gen")).unwrap();
+        std::fs::write(root.join("bad_gen/junk.py"), "junk").unwrap();
+        assert!(!shadow.is_clean().unwrap());
+
+        // Invalid ref must fail without touching workspace.
+        assert!(shadow.rollback("nonexistent-deadbeef-ref").is_err());
+        assert_eq!(
+            std::fs::read_to_string(root.join("main.py")).unwrap(),
+            "broken syntax ???\n"
+        );
+
+        // Rollback to milestone checkpoint.
+        let rolled_head = shadow.rollback(&checkpoint).unwrap();
+        assert_eq!(rolled_head, checkpoint);
+        assert!(shadow.is_clean().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(root.join("main.py")).unwrap(),
+            "v2 = True\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("helper.py")).unwrap(),
+            "def helper(): return 1\n"
+        );
+        assert!(!root.join("bad_gen").exists());
+
+        // Excluded internal/env directories must remain completely intact.
+        assert!(root.join(".sisu/spec.toml").is_file());
+        assert!(root.join(".sisu/shards/python_pydantic_2_14/meta.json").is_file());
+        assert!(root.join(".venv/keep.txt").is_file());
+        assert!(root.join("target/keep.bin").is_file());
+        assert!(root.join("node_modules/keep.js").is_file());
+
+        // Can also roll all the way back to initial baseline.
+        let back_to_base = shadow.rollback(&baseline).unwrap();
+        assert_eq!(back_to_base, baseline);
+        assert_eq!(
+            std::fs::read_to_string(root.join("main.py")).unwrap(),
+            "v1 = True\n"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
