@@ -19,8 +19,14 @@ pub use language_config::{
 };
 pub use location::ProjectLocation;
 pub use mode_config::{ExecutionMode, ModeConfig};
-pub use models_config::{ApiProvider, LocalProvider, ModelConfig, ModelSource};
-pub use prompts::{build_system_prompt, build_system_prompt_with_framework};
+pub use models_config::{
+    ApiProvider, DEFAULT_OLLAMA_NUM_CTX, LocalProvider, ModelConfig, ModelSource,
+};
+pub use prompts::{
+    BASE_JUDGE_SYSTEM_PROMPT, FILE_BLOCK_END, FILE_BLOCK_START_PREFIX, FILE_BLOCK_SUFFIX,
+    ModelPromptProfile, PromptProfileRegistry, PromptTier, build_judge_system_prompt,
+    build_system_prompt, build_system_prompt_for_profile, build_system_prompt_with_framework,
+};
 pub use shadow_git::{ShadowDiff, ShadowGit};
 pub use shards::{
     AvailableShard, DependencyShardStatus, FrameworkSpec, ShardMatchOutcome, ShardUnpackStatus,
@@ -30,7 +36,9 @@ pub use sisu_home::{
     CredentialSource, CredentialsStore, GlobalConfig, ProviderAuthStatus, ResolvedCredential,
     SisuHome, SisuHomeInitReport,
 };
-pub use workspace_state::{MilestoneRecord, MilestoneStatus, WorkspaceSpec, WorkspaceState};
+pub use workspace_state::{
+    MilestoneRecord, MilestoneStatus, RepairAttemptLog, WorkspaceSpec, WorkspaceState,
+};
 
 /// Optional overrides applied when loading an existing workspace.
 #[derive(Debug, Default, Clone)]
@@ -45,6 +53,7 @@ pub struct LoadOverrides {
     pub verify_cmds: Option<Vec<String>>,
     pub temperature: Option<f64>,
     pub max_tokens: Option<u64>,
+    pub num_ctx: Option<u32>,
 }
 
 /// Whether a loaded workspace already belonged to Sisu or was attached from an
@@ -126,10 +135,12 @@ impl SisuSpec {
         language: LanguageConfig,
         mode: ModeConfig,
     ) -> Self {
-        let system_prompt = build_system_prompt_with_framework(
+        let profile = ModelPromptProfile::from_model_config(&model);
+        let system_prompt = build_system_prompt_for_profile(
             mode.mode,
             language.language,
             language.framework.as_ref(),
+            &profile,
         );
         Self {
             location,
@@ -332,6 +343,9 @@ fn load_existing_sisu_workspace(
     if overrides.max_tokens.is_some() {
         model = model.with_max_tokens(overrides.max_tokens);
     }
+    if overrides.num_ctx.is_some() {
+        model = model.with_num_ctx(overrides.num_ctx);
+    }
 
     let spec = SisuSpec::new(location, model, language, mode);
     let mut steps = vec![format!(
@@ -466,6 +480,9 @@ fn attach_existing_project(
     }
     if overrides.max_tokens.is_some() {
         model = model.with_max_tokens(overrides.max_tokens);
+    }
+    if overrides.num_ctx.is_some() {
+        model = model.with_num_ctx(overrides.num_ctx);
     }
 
     let spec = SisuSpec::new(location, model, language, mode);

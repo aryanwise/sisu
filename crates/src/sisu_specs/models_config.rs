@@ -6,13 +6,18 @@ use clap::ValueEnum;
 use rig::operation::Completion;
 use rig::providers::anthropic::AnthropicConfig;
 use rig::providers::gemini::GeminiConfig;
+use rig::providers::ollama::extension::OllamaOptions;
 use rig::providers::ollama::OllamaConfig;
-use rig::providers::openai::wire::{LLAMACPP, OPENROUTER};
+use rig::providers::openai::wire::{GROQ, LLAMACPP, OPENAI, OPENROUTER};
 use rig::providers::openai::OpenAIConfig;
 use rig::{Agent, AgentBuilder, DynModel};
 use serde::{Deserialize, Serialize};
 
 use crate::sisu_specs::sisu_home::{CredentialSource, SisuHome};
+
+/// Default Ollama context window (`options.num_ctx`) applied when unset so
+/// multi-line code generation and shard prompt context have comfortable headroom.
+pub const DEFAULT_OLLAMA_NUM_CTX: u32 = 8192;
 
 /// Supported local model runtimes (backed by `rig` providers).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
@@ -81,14 +86,20 @@ pub enum ApiProvider {
     Anthropic,
     Gemini,
     OpenRouter,
+    Groq,
+    #[value(name = "openai-compat", alias = "openai_compat", alias = "custom")]
+    #[serde(rename = "openai-compat", alias = "openai_compat")]
+    OpenAiCompat,
 }
 
 impl ApiProvider {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::OpenAI,
         Self::Anthropic,
         Self::Gemini,
         Self::OpenRouter,
+        Self::Groq,
+        Self::OpenAiCompat,
     ];
 
     /// Lowercase provider key used in `~/.sisu/credentials.toml` (`[providers.<key>]`).
@@ -98,6 +109,16 @@ impl ApiProvider {
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
             Self::OpenRouter => "openrouter",
+            Self::Groq => "groq",
+            Self::OpenAiCompat => "openai-compat",
+        }
+    }
+
+    /// Optional alternate table/field key tolerated in hand-edited `credentials.toml`.
+    pub fn alternate_key_name(self) -> Option<&'static str> {
+        match self {
+            Self::OpenAiCompat => Some("openai_compat"),
+            _ => None,
         }
     }
 
@@ -107,6 +128,17 @@ impl ApiProvider {
             Self::Anthropic => "ANTHROPIC_API_KEY",
             Self::Gemini => "GEMINI_API_KEY",
             Self::OpenRouter => "OPENROUTER_API_KEY",
+            Self::Groq => "GROQ_API_KEY",
+            Self::OpenAiCompat => "OPENAI_COMPAT_API_KEY",
+        }
+    }
+
+    /// Optional environment variable specifying a custom base URL for this provider.
+    pub fn base_url_env(self) -> Option<&'static str> {
+        match self {
+            Self::Groq => Some("GROQ_API_BASE_URL"),
+            Self::OpenAiCompat => Some("OPENAI_COMPAT_BASE_URL"),
+            _ => None,
         }
     }
 
@@ -116,6 +148,8 @@ impl ApiProvider {
             Self::Anthropic => "claude-sonnet-4-6",
             Self::Gemini => "gemini-2.5-flash",
             Self::OpenRouter => "qwen/qwen-2.5-coder-32b-instruct",
+            Self::Groq => "llama-3.3-70b-versatile",
+            Self::OpenAiCompat => "gpt-4o-mini",
         }
     }
 }
@@ -127,6 +161,8 @@ impl fmt::Display for ApiProvider {
             Self::Anthropic => write!(f, "anthropic"),
             Self::Gemini => write!(f, "gemini"),
             Self::OpenRouter => write!(f, "openrouter"),
+            Self::Groq => write!(f, "groq"),
+            Self::OpenAiCompat => write!(f, "openai-compat"),
         }
     }
 }
@@ -140,8 +176,12 @@ impl FromStr for ApiProvider {
             "anthropic" | "claude" => Ok(Self::Anthropic),
             "gemini" | "google" => Ok(Self::Gemini),
             "openrouter" => Ok(Self::OpenRouter),
+            "groq" => Ok(Self::Groq),
+            "openai-compat" | "openai_compat" | "openai-compatible" | "custom" => {
+                Ok(Self::OpenAiCompat)
+            }
             other => bail!(
-                "unsupported API provider '{other}' (supported: openai, anthropic, gemini, openrouter)"
+                "unsupported API provider '{other}' (supported: openai, anthropic, gemini, openrouter, groq, openai-compat)"
             ),
         }
     }
@@ -287,6 +327,10 @@ pub struct ModelConfig {
     pub model_name: String,
     pub temperature: Option<f64>,
     pub max_tokens: Option<u64>,
+    /// Optional context window size (`options.num_ctx`) for local Ollama models.
+    /// When `None` on Ollama, defaults to `SISU_OLLAMA_NUM_CTX` or [`DEFAULT_OLLAMA_NUM_CTX`] (`8192`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_ctx: Option<u32>,
 }
 
 impl ModelConfig {
@@ -300,6 +344,7 @@ impl ModelConfig {
             model_name,
             temperature: None,
             max_tokens: None,
+            num_ctx: None,
         })
     }
 
@@ -311,6 +356,37 @@ impl ModelConfig {
     pub fn with_max_tokens(mut self, max_tokens: Option<u64>) -> Self {
         self.max_tokens = max_tokens;
         self
+    }
+
+    pub fn with_num_ctx(mut self, num_ctx: Option<u32>) -> Self {
+        self.num_ctx = num_ctx.filter(|&v| v > 0);
+        self
+    }
+
+    /// Resolve effective Ollama `options.num_ctx` headroom for local Ollama models
+    /// (`self.num_ctx` -> `SISU_OLLAMA_NUM_CTX` env var -> [`DEFAULT_OLLAMA_NUM_CTX`] `8192`).
+    /// Returns `None` for non-Ollama providers.
+    pub fn effective_ollama_num_ctx(&self) -> Option<u32> {
+        if !matches!(
+            self.source,
+            ModelSource::Local {
+                provider: LocalProvider::Ollama,
+                ..
+            }
+        ) {
+            return None;
+        }
+        if let Some(explicit) = self.num_ctx.filter(|&v| v > 0) {
+            return Some(explicit);
+        }
+        if let Ok(raw) = std::env::var("SISU_OLLAMA_NUM_CTX") {
+            if let Ok(parsed) = raw.trim().parse::<u32>() {
+                if parsed > 0 {
+                    return Some(parsed);
+                }
+            }
+        }
+        Some(DEFAULT_OLLAMA_NUM_CTX)
     }
 
     /// Inspect where API credentials will be loaded from without returning the secret.
@@ -393,6 +469,24 @@ impl ModelConfig {
                         }
                         Ok(cfg.client().chat(&self.model_name).erase())
                     }
+                    ApiProvider::Groq => {
+                        let mut cfg = OpenAIConfig::with_key(&GROQ, resolved.api_key.as_str());
+                        if let Some(url) = effective_url {
+                            cfg = cfg.with_base_url(url);
+                        }
+                        Ok(cfg.client().chat(&self.model_name).erase())
+                    }
+                    ApiProvider::OpenAiCompat => {
+                        let url = effective_url.ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "openai-compat API provider requires a base URL: pass --base-url <URL>, set OPENAI_COMPAT_BASE_URL, or configure [providers.openai-compat].base_url in {}",
+                                home.credentials_path().display()
+                            )
+                        })?;
+                        let cfg = OpenAIConfig::with_key(&OPENAI, resolved.api_key.as_str())
+                            .with_base_url(url);
+                        Ok(cfg.client().chat(&self.model_name).erase())
+                    }
                 }
             }
         }
@@ -406,9 +500,13 @@ impl ModelConfig {
             LocalProvider::Ollama => {
                 let mut cfg = OllamaConfig::from_env().unwrap_or_else(|_| OllamaConfig::new());
                 if let Some(url) = base_url {
-                    cfg = cfg.with_base_url(url);
+                    let clean = url.trim().trim_end_matches('/');
+                    let normalized = clean.strip_suffix("/v1").unwrap_or(clean);
+                    cfg = cfg.with_base_url(normalized);
                 }
-                Ok(cfg.client().completion(&self.model_name).erase())
+                // Use native Ollama `/api/chat` so `options.num_ctx` (context headroom)
+                // and native structured `format` (on Plan/Judge) are sent directly.
+                Ok(cfg.client().native_completion(&self.model_name).erase())
             }
             LocalProvider::LlamaCpp => {
                 let mut cfg = OpenAIConfig::from_env_with(&LLAMACPP)
@@ -422,7 +520,12 @@ impl ModelConfig {
                 let url = base_url
                     .as_deref()
                     .unwrap_or_else(|| LocalProvider::OpenAiCompat.default_base_url());
-                let cfg = OpenAIConfig::with_key(&LLAMACPP, "local").with_base_url(url);
+                let key = std::env::var("OPENAI_COMPAT_API_KEY")
+                    .ok()
+                    .map(|k| k.trim().to_owned())
+                    .filter(|k| !k.is_empty())
+                    .unwrap_or_else(|| "local".to_owned());
+                let cfg = OpenAIConfig::with_key(&LLAMACPP, key).with_base_url(url);
                 Ok(cfg.client().chat(&self.model_name).erase())
             }
         }
@@ -450,6 +553,9 @@ impl ModelConfig {
         if let Some(max_tokens) = self.max_tokens {
             builder = builder.max_tokens(max_tokens);
         }
+        if let Some(num_ctx) = self.effective_ollama_num_ctx() {
+            builder = builder.provider_option(OllamaOptions::default().num_ctx(num_ctx));
+        }
 
         builder.build()
     }
@@ -463,6 +569,9 @@ impl fmt::Display for ModelConfig {
         }
         if let Some(tokens) = self.max_tokens {
             write!(f, " | max_tokens: {tokens}")?;
+        }
+        if let Some(num_ctx) = self.effective_ollama_num_ctx() {
+            write!(f, " | num_ctx: {num_ctx}")?;
         }
         Ok(())
     }
@@ -482,11 +591,37 @@ mod tests {
             "qwen2.5-coder:7b",
         )
         .unwrap();
+        assert_eq!(cfg.effective_ollama_num_ctx(), Some(DEFAULT_OLLAMA_NUM_CTX));
+        assert_eq!(DEFAULT_OLLAMA_NUM_CTX, 8192);
+        assert!(cfg.to_string().contains("num_ctx: 8192"));
+
+        let custom = cfg.clone().with_num_ctx(Some(16384));
+        assert_eq!(custom.effective_ollama_num_ctx(), Some(16384));
+
         let model = cfg.build_completion_model().unwrap();
         assert_eq!(model.name(), "ollama");
         assert_eq!(model.id(), Some("qwen2.5-coder:7b"));
 
         let _agent = cfg.build_agent("You are sisu.").unwrap();
+
+        // Verify the native Ollama `/api/chat` wire encodes `options.num_ctx = 8192` offline.
+        use rig::completion::CompletionRequest;
+        use rig::wire::{Mode, Operation, Wire};
+
+        let wire = OllamaConfig::new()
+            .client()
+            .native_completion("qwen2.5-coder:7b")
+            .wire;
+        let req = CompletionRequest::new("hello")
+            .provider_option(OllamaOptions::default().num_ctx(DEFAULT_OLLAMA_NUM_CTX));
+        let prepared = Completion::prepare(req, &wire.describe()).unwrap();
+        let encoded = wire.encode(prepared, Mode::Unary).unwrap();
+        let rig::wire::Body::Bytes(ref bytes) = *encoded.request.body() else {
+            panic!("expected JSON bytes body for Ollama /api/chat");
+        };
+        let body: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(body["options"]["num_ctx"], serde_json::json!(8192));
+        assert_eq!(encoded.request.uri().path(), "/api/chat");
     }
 
     #[test]
@@ -579,6 +714,125 @@ mod tests {
         let model = cfg.build_completion_model_with_home(&home).unwrap();
         assert_eq!(model.id(), Some("qwen/qwen-2.5-coder-32b-instruct"));
         let _agent = cfg.build_agent_with_home("You are sisu.", &home).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builds_groq_and_authenticated_openai_compat_api_models_with_wire_auth_and_base_url() {
+        use rig::completion::CompletionRequest;
+        use rig::wire::{Mode, Operation, Wire};
+
+        let dir = std::env::temp_dir().join(format!(
+            "sisu-groq-compat-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = SisuHome::from_dir(&dir).unwrap();
+
+        // 1. Native Groq provider via SisuHome credentials + spec-label round-trip.
+        home.set_api_key(ApiProvider::Groq, "gsk-test-secret-1234", None)
+            .unwrap();
+        let groq_source = ModelSource::Api {
+            provider: ApiProvider::Groq,
+            api_key: None,
+            base_url: None,
+        };
+        assert_eq!(groq_source.spec_label(), "api:groq");
+        assert_eq!(
+            ModelSource::from_spec_label("api:groq").unwrap(),
+            groq_source
+        );
+
+        let groq_cfg = ModelConfig::new(groq_source, "llama-3.3-70b-versatile").unwrap();
+        let groq_model = groq_cfg.build_completion_model_with_home(&home).unwrap();
+        assert_eq!(groq_model.name(), "groq");
+        assert_eq!(groq_model.id(), Some("llama-3.3-70b-versatile"));
+        let _groq_agent = groq_cfg
+            .build_agent_with_home("You are sisu.", &home)
+            .unwrap();
+
+        // Verify Groq chat wire encodes the native Groq URL + Bearer auth header offline.
+        let groq_wire = OpenAIConfig::with_key(&GROQ, "gsk-test-secret-1234")
+            .client()
+            .chat("llama-3.3-70b-versatile")
+            .wire;
+        let prepared =
+            Completion::prepare(CompletionRequest::new("hi"), &groq_wire.describe()).unwrap();
+        let encoded = groq_wire.encode(prepared, Mode::Unary).unwrap();
+        assert_eq!(
+            encoded.request.uri().to_string(),
+            "https://api.groq.com/openai/v1/chat/completions"
+        );
+        assert_eq!(
+            encoded
+                .request
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer gsk-test-secret-1234")
+        );
+
+        // 2. Authenticated remote `openai-compat` API provider requires a base URL and sends
+        //    Chat Completions + Bearer token directly without any local loopback relay.
+        let compat_missing_url = ModelConfig::new(
+            ModelSource::Api {
+                provider: ApiProvider::OpenAiCompat,
+                api_key: Some("sk-compat-key-9999".to_owned()),
+                base_url: None,
+            },
+            "custom-coder-32b",
+        )
+        .unwrap();
+        if std::env::var("OPENAI_COMPAT_BASE_URL").is_err() {
+            let err = compat_missing_url
+                .build_completion_model_with_home(&home)
+                .unwrap_err();
+            assert!(err.to_string().contains("requires a base URL"));
+        }
+
+        home.set_api_key(
+            ApiProvider::OpenAiCompat,
+            "sk-compat-stored-5678",
+            Some("https://gateway.example.test/v1".to_owned()),
+        )
+        .unwrap();
+        let compat_source = ModelSource::Api {
+            provider: ApiProvider::OpenAiCompat,
+            api_key: None,
+            base_url: Some("https://gateway.example.test/v1".to_owned()),
+        };
+        let label = compat_source.spec_label();
+        assert_eq!(label, "api:openai-compat (https://gateway.example.test/v1)");
+        assert_eq!(ModelSource::from_spec_label(&label).unwrap(), compat_source);
+
+        let compat_cfg = ModelConfig::new(compat_source, "custom-coder-32b").unwrap();
+        let compat_model = compat_cfg.build_completion_model_with_home(&home).unwrap();
+        assert_eq!(compat_model.id(), Some("custom-coder-32b"));
+        let _compat_agent = compat_cfg
+            .build_agent_with_home("You are sisu.", &home)
+            .unwrap();
+
+        let compat_wire = OpenAIConfig::with_key(&OPENAI, "sk-compat-stored-5678")
+            .with_base_url("https://gateway.example.test/v1")
+            .client()
+            .chat("custom-coder-32b")
+            .wire;
+        let prepared2 =
+            Completion::prepare(CompletionRequest::new("hi"), &compat_wire.describe()).unwrap();
+        let encoded2 = compat_wire.encode(prepared2, Mode::Unary).unwrap();
+        assert_eq!(
+            encoded2.request.uri().to_string(),
+            "https://gateway.example.test/v1/chat/completions"
+        );
+        assert_eq!(
+            encoded2
+                .request
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer sk-compat-stored-5678")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -108,6 +108,25 @@ pub enum MilestoneStatus {
     RolledBack,
 }
 
+/// Compact persisted diagnostic summary for a single repair retry attempt in `.sisu/state.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairAttemptLog {
+    pub attempt: u32,
+    pub escalation_level: String,
+    pub parse_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_error: Option<String>,
+    pub syntax_precheck_failed: bool,
+    pub skipped_duplicate: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verifier_exit_codes: Vec<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gate_failures: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_hash: Option<String>,
+    pub checker_passed: bool,
+}
+
 /// Typed milestone tracking entry persisted in `<project_root>/.sisu/state.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MilestoneRecord {
@@ -121,6 +140,12 @@ pub struct MilestoneRecord {
     pub checkpoint_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failed_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repair_diagnostics: Vec<RepairAttemptLog>,
 }
 
 /// Rolling JIT execution state stored at `<project_root>/.sisu/state.toml`.
@@ -134,6 +159,10 @@ pub struct WorkspaceState {
     pub failed_hashes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_milestone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failed_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     #[serde(default)]
     pub milestones: Vec<MilestoneRecord>,
 }
@@ -182,6 +211,9 @@ impl WorkspaceState {
                 attempts: 0,
                 checkpoint_commit: None,
                 last_error_hash: None,
+                last_failed_phase: None,
+                last_error: None,
+                repair_diagnostics: Vec::new(),
             });
             self.milestones.last_mut().expect("just pushed")
         }
@@ -206,10 +238,14 @@ impl WorkspaceState {
             .ok_or_else(|| anyhow::anyhow!("unknown milestone '{id}'"))?;
         rec.status = MilestoneStatus::InProgress;
         rec.attempts = rec.attempts.saturating_add(1);
+        rec.last_failed_phase = None;
+        rec.last_error = None;
         if checkpoint_commit.is_some() {
             rec.checkpoint_commit = checkpoint_commit;
         }
         self.current_milestone = Some(id.to_owned());
+        self.last_failed_phase = None;
+        self.last_error = None;
         Ok(())
     }
 
@@ -227,9 +263,13 @@ impl WorkspaceState {
             .ok_or_else(|| anyhow::anyhow!("unknown milestone '{id}'"))?;
         rec.status = MilestoneStatus::Completed;
         rec.last_error_hash = None;
+        rec.last_failed_phase = None;
+        rec.last_error = None;
         if self.current_milestone.as_deref() == Some(id) {
             self.current_milestone = None;
         }
+        self.last_failed_phase = None;
+        self.last_error = None;
         self.record_completed_step(summary);
         Ok(())
     }
@@ -256,10 +296,66 @@ impl WorkspaceState {
         if let Some(hash) = error_hash {
             self.record_failed_hash(hash);
         }
-        if rolled_back && self.current_milestone.as_deref() == Some(id) {
+        if self.current_milestone.as_deref() == Some(id) {
             self.current_milestone = None;
         }
         Ok(())
+    }
+
+    /// Persist a terminal failure status along with the exact phase (`plan`,
+    /// `build`, `checker`, `repair`, `judge`) and error summary so stopped runs
+    /// never remain stuck in `status = "in_progress"`.
+    pub fn record_phase_failure(
+        &mut self,
+        milestone_id: Option<&str>,
+        phase: &str,
+        error_summary: impl Into<String>,
+        error_hash: Option<String>,
+        rolled_back: bool,
+    ) {
+        let phase_clean = phase.trim().to_ascii_lowercase();
+        let err_text = truncate_state_error(&error_summary.into(), 400);
+
+        self.last_failed_phase = Some(phase_clean.clone());
+        self.last_error = Some(err_text.clone());
+        self.current_milestone = None;
+
+        if let Some(hash) = error_hash.as_ref() {
+            self.record_failed_hash(hash.clone());
+        }
+
+        if let Some(id) = milestone_id {
+            if let Some(rec) = self.milestones.iter_mut().find(|m| m.id == id) {
+                rec.status = if rolled_back {
+                    MilestoneStatus::RolledBack
+                } else {
+                    MilestoneStatus::Failed
+                };
+                rec.last_failed_phase = Some(phase_clean);
+                rec.last_error = Some(err_text);
+                if error_hash.is_some() {
+                    rec.last_error_hash = error_hash;
+                }
+            }
+        }
+    }
+
+    /// Append a per-attempt repair diagnostic entry to the given milestone.
+    pub fn record_repair_diagnostic(&mut self, milestone_id: &str, entry: RepairAttemptLog) {
+        if let Some(rec) = self.milestones.iter_mut().find(|m| m.id == milestone_id) {
+            rec.repair_diagnostics.push(entry);
+        }
+    }
+}
+
+fn truncate_state_error(raw: &str, max_chars: usize) -> String {
+    let single_line = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | ");
+    if single_line.chars().count() <= max_chars {
+        single_line
+    } else {
+        let mut s: String = single_line.chars().take(max_chars).collect();
+        s.push_str("...");
+        s
     }
 }
 

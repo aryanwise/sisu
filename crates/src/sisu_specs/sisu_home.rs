@@ -148,9 +148,14 @@ impl CredentialsStore {
     /// 3. Top-level `<ENV_VAR>`, `<provider>`, or `<provider>_api_key`
     pub fn api_key_for(&self, provider: ApiProvider) -> Option<String> {
         let key_name = provider.key_name();
+        let alt_key = provider.alternate_key_name();
         let env_name = provider.api_key_env();
 
-        if let Some(entry) = self.providers.get(key_name) {
+        if let Some(entry) = self
+            .providers
+            .get(key_name)
+            .or_else(|| alt_key.and_then(|alt| self.providers.get(alt)))
+        {
             if let Some(key) = non_empty_trimmed(entry.api_key.as_deref()) {
                 return Some(key);
             }
@@ -159,6 +164,7 @@ impl CredentialsStore {
         if let Some(val) = self
             .api_keys
             .get(key_name)
+            .or_else(|| alt_key.and_then(|alt| self.api_keys.get(alt)))
             .or_else(|| self.api_keys.get(env_name))
         {
             if let Some(key) = non_empty_trimmed(Some(val.as_str())) {
@@ -166,11 +172,15 @@ impl CredentialsStore {
             }
         }
 
-        let flat_candidates = [
+        let mut flat_candidates = vec![
             env_name.to_owned(),
             key_name.to_owned(),
             format!("{key_name}_api_key"),
         ];
+        if let Some(alt) = alt_key {
+            flat_candidates.push(alt.to_owned());
+            flat_candidates.push(format!("{alt}_api_key"));
+        }
         for candidate in &flat_candidates {
             if let Some(val) = self.extra.get(candidate).and_then(toml::Value::as_str) {
                 if let Some(key) = non_empty_trimmed(Some(val)) {
@@ -186,6 +196,11 @@ impl CredentialsStore {
     pub fn base_url_for(&self, provider: ApiProvider) -> Option<String> {
         self.providers
             .get(provider.key_name())
+            .or_else(|| {
+                provider
+                    .alternate_key_name()
+                    .and_then(|alt| self.providers.get(alt))
+            })
             .and_then(|entry| non_empty_trimmed(entry.base_url.as_deref()))
     }
 
@@ -506,7 +521,12 @@ impl SisuHome {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let explicit_base_url = non_empty_trimmed(inline_base_url);
+        let explicit_base_url = non_empty_trimmed(inline_base_url).or_else(|| {
+            provider
+                .base_url_env()
+                .and_then(|var| env_lookup(var))
+                .and_then(|v| non_empty_trimmed(Some(&v)))
+        });
 
         // Lazy loader for credentials.toml so inline/env callers don't fail on absent files.
         let load_optional_base_url = || -> Option<String> {
@@ -566,7 +586,12 @@ impl SisuHome {
             let env_var = provider.api_key_env();
             let env_key = env_lookup(env_var).and_then(|v| non_empty_trimmed(Some(&v)));
             let file_key = store.api_key_for(provider);
-            let has_custom_base_url = store.base_url_for(provider).is_some();
+            let has_custom_base_url = store.base_url_for(provider).is_some()
+                || provider
+                    .base_url_env()
+                    .and_then(|var| env_lookup(var))
+                    .and_then(|v| non_empty_trimmed(Some(&v)))
+                    .is_some();
 
             let (configured, source, key_hint) = if let Some(key) = env_key {
                 (
@@ -880,7 +905,7 @@ base_url = "https://openrouter.ai/api/v1"
                 (var == "ANTHROPIC_API_KEY").then(|| "sk-ant-env-8888".to_owned())
             })
             .unwrap();
-        assert_eq!(statuses.len(), 4);
+        assert_eq!(statuses.len(), ApiProvider::ALL.len());
 
         let anthropic = statuses
             .iter()
@@ -951,6 +976,85 @@ base_url = "https://openrouter.ai/api/v1"
             store.api_key_for(ApiProvider::Gemini).as_deref(),
             Some("AIza-gemini-2222")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_groq_and_openai_compat_env_keys_base_urls_and_hand_edited_tables() {
+        let (dir, home) = temp_home("groq-compat-env");
+
+        // 1. Groq resolves GROQ_API_KEY and optional GROQ_API_BASE_URL from env cleanly.
+        let groq_res = home
+            .resolve_api_key_with_env(ApiProvider::Groq, None, None, |var| match var {
+                "GROQ_API_KEY" => Some("gsk-from-env-4242".to_owned()),
+                "GROQ_API_BASE_URL" => Some("https://api.groq.com/openai/v1".to_owned()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(groq_res.api_key, "gsk-from-env-4242");
+        assert_eq!(
+            groq_res.base_url.as_deref(),
+            Some("https://api.groq.com/openai/v1")
+        );
+        assert_eq!(groq_res.source, CredentialSource::EnvVar("GROQ_API_KEY"));
+
+        // 2. OpenAiCompat resolves OPENAI_COMPAT_API_KEY + OPENAI_COMPAT_BASE_URL from env,
+        //    and also accepts hand-edited `[providers.openai_compat]` in credentials.toml.
+        let compat_env = home
+            .resolve_api_key_with_env(ApiProvider::OpenAiCompat, None, None, |var| match var {
+                "OPENAI_COMPAT_API_KEY" => Some("sk-compat-env-1111".to_owned()),
+                "OPENAI_COMPAT_BASE_URL" => Some("https://remote.example/v1".to_owned()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(compat_env.api_key, "sk-compat-env-1111");
+        assert_eq!(
+            compat_env.base_url.as_deref(),
+            Some("https://remote.example/v1")
+        );
+        assert_eq!(
+            compat_env.source,
+            CredentialSource::EnvVar("OPENAI_COMPAT_API_KEY")
+        );
+
+        home.ensure_initialized().unwrap();
+        std::fs::write(
+            home.credentials_path(),
+            "[providers.openai_compat]\napi_key = \"sk-compat-file-9999\"\nbase_url = \"https://file.example/v1\"\n",
+        )
+        .unwrap();
+        let compat_file = home
+            .resolve_api_key_with_env(ApiProvider::OpenAiCompat, None, None, |_| None)
+            .unwrap();
+        assert_eq!(compat_file.api_key, "sk-compat-file-9999");
+        assert_eq!(
+            compat_file.base_url.as_deref(),
+            Some("https://file.example/v1")
+        );
+        assert_eq!(
+            compat_file.source,
+            CredentialSource::GlobalCredentialsFile(home.credentials_path())
+        );
+
+        let statuses = home
+            .provider_statuses_with_env(|var| match var {
+                "GROQ_API_KEY" => Some("gsk-from-env-4242".to_owned()),
+                _ => None,
+            })
+            .unwrap();
+        let groq_status = statuses
+            .iter()
+            .find(|s| s.provider == ApiProvider::Groq)
+            .unwrap();
+        assert!(groq_status.configured);
+        assert_eq!(groq_status.env_var, "GROQ_API_KEY");
+        let compat_status = statuses
+            .iter()
+            .find(|s| s.provider == ApiProvider::OpenAiCompat)
+            .unwrap();
+        assert!(compat_status.configured);
+        assert!(compat_status.has_custom_base_url);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

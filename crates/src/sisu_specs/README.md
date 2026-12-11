@@ -14,10 +14,10 @@ It takes user inputs (project folder, language, optional framework/version, loca
 | `sisu_home.rs` | Manages global Sisu home (`~/.sisu/` or `$SISU_HOME`): API credentials (`credentials.toml` with `0600` perms), non-secret global config/install metadata (`config.toml` shared with `sisu-ui`), global compressed shards store (`shards/`), and strict key resolution (`inline` → env var → `credentials.toml`). | `SisuHome`, `GlobalConfig`, `CredentialsStore`, `CredentialSource`, `ProviderAuthStatus`, `ResolvedCredential` |
 | `shards.rs` | Validates & normalizes framework/version selections (`major.minor` → `<lang>_<framework>_<ver>`), dynamically discovers `.tar.zst` shard archives and matches manifest dependencies (`Matched(shard_id)` vs `Unmatched` warning), and safely packs/unpacks **only** the needed shard(s) into `<project_root>/.sisu/shards/`. | `FrameworkSpec`, `ShardUnpackStatus`, `ShardMatchOutcome`, `DependencyShardStatus`, `AvailableShard`, `discover_available_shards`, `match_dependencies_to_shards`, `ensure_detected_project_shards`, `ensure_project_shard`, `ensure_project_shard_strict`, `pack_shard_archive`, `unpack_shard_archive`, `list_unpacked_shards` |
 | `models_config.rs` | Configures Local or API LLM providers using `rig` (`0.47.0`), loads API keys safely through `SisuHome` (env vars or `~/.sisu/credentials.toml`), redacts secrets, and builds type-erased `DynModel<Completion>` and `Agent` handles. | `ModelConfig`, `ModelSource`, `LocalProvider`, `ApiProvider` |
-| `prompts.rs` | Stores base, mode (`Build` / `Plan`), and language-specific prompts and composes the final agent system prompt (including active framework/version + shard ID when selected). | `BASE_SYSTEM_PROMPT`, `BUILD_MODE_PROMPT`, `PLAN_MODE_PROMPT`, `build_system_prompt`, `build_system_prompt_with_framework` |
+| `prompts.rs` | Dynamic, model-aware prompt builder (`PromptTier`, `ModelPromptProfile`, `PromptProfileRegistry`) serving as the single source of truth for base, language, framework, Plan, Build, Repair, and Judge prompts across `sisu_specs` and `sisu_execution`. | `PromptTier`, `ModelPromptProfile`, `PromptProfileRegistry`, `BASE_SYSTEM_PROMPT`, `BASE_JUDGE_SYSTEM_PROMPT`, `build_system_prompt_for_profile`, `plan_phase_guidance`, `replan_correction_guidance`, `build_phase_guidance`, `repair_phase_guidance`, `build_judge_system_prompt`, `judge_review_guidance`, `judge_revision_guidance` |
 | `language_config.rs` | Supports `Python`, `TypeScript`, and `Rust` with optional `FrameworkSpec`: auto-detects existing projects and declared manifest dependencies (`requirements.txt`, `pyproject.toml`, `Cargo.toml`, `package.json`), configures isolated env vars & `verify_cmds`, and runs idempotent scaffolding. | `Language`, `LanguageConfig`, `DetectedDependency`, `EnvInspection`, `detect_language`, `detect_dependencies` |
 | `mode_config.rs` | Tracks execution mode (`Build` default, `Plan` reserved for later) and validates the user's task prompt (goal). | `ExecutionMode`, `ModeConfig` |
-| `workspace_state.rs` | Reads and writes typed TOML files under `.sisu/` (`spec.toml` with optional framework fields + `verify_cmds: Vec<String>`, and `state.toml` with rolling `completed_steps`, `failed_hashes`, and milestone tracking) and creates `.sisu/shards/`. | `WorkspaceSpec`, `WorkspaceState`, `MilestoneRecord`, `MilestoneStatus`, `SisuDirReport`, `init_sisu_dir`, `load_workspace_spec`, `load_workspace_state`, `save_workspace_state` |
+| `workspace_state.rs` | Reads and writes typed TOML files under `.sisu/` (`spec.toml` with optional framework fields + `verify_cmds: Vec<String>`, and `state.toml` with rolling `completed_steps`, `failed_hashes`, milestone tracking, terminal `last_failed_phase`/`last_error`, and per-attempt `repair_diagnostics`) and creates `.sisu/shards/`. | `WorkspaceSpec`, `WorkspaceState`, `MilestoneRecord`, `MilestoneStatus`, `RepairAttemptLog`, `SisuDirReport`, `init_sisu_dir`, `load_workspace_spec`, `load_workspace_state`, `save_workspace_state` |
 | `shadow_git.rs` | Manages an isolated bare Git repository at `.sisu/shadow.git` for clean baseline snapshots, milestone checkpoints, and safe rollbacks without touching `<project_root>/.git`. | `ShadowGit` (`init_baseline`, `ensure_initialized`, `head_commit`, `is_clean`, `snapshot`, `rollback`) |
 
 ---
@@ -75,7 +75,7 @@ When a user installs or runs Sisu, global Sisu state lives in a single central h
 ### API Key Resolution Precedence
 When building an API-backed `rig` model/agent, `SisuHome::resolve_api_key` checks sources in strict order:
 1. **Inline override**: `--api-key <KEY>` (kept in memory only; never saved to project files).
-2. **Environment variable**: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `OPENROUTER_API_KEY`.
+2. **Environment variable**: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, or `OPENAI_COMPAT_API_KEY` (with optional `GROQ_API_BASE_URL` / `OPENAI_COMPAT_BASE_URL`).
 3. **Global `~/.sisu/credentials.toml`**: `[providers.<provider>].api_key` (also accepts hand-edited `[api_keys]` or top-level `<ENV_VAR>` entries).
 
 Example `~/.sisu/credentials.toml`:
@@ -256,6 +256,8 @@ Currently 3 languages are supported (`Language`: `Python`, `TypeScript`, `Rust`)
 | Anthropic | `anthropic` | `ANTHROPIC_API_KEY` | `[providers.anthropic]` | `claude-sonnet-4-6` |
 | Gemini | `gemini` | `GEMINI_API_KEY` | `[providers.gemini]` | `gemini-2.5-flash` |
 | OpenRouter | `openrouter` | `OPENROUTER_API_KEY` | `[providers.openrouter]` | `qwen/qwen-2.5-coder-32b-instruct` |
+| Groq | `groq` | `GROQ_API_KEY` | `[providers.groq]` | `llama-3.3-70b-versatile` |
+| OpenAI-compatible remote API | `openai-compat` | `OPENAI_COMPAT_API_KEY` (+ `OPENAI_COMPAT_BASE_URL` / `--base-url`) | `[providers.openai-compat]` | `gpt-4o-mini` |
 
 ---
 
