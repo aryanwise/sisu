@@ -131,8 +131,12 @@ impl LexicalSymbolReranker {
         let symbol_lower = record.symbol.to_ascii_lowercase();
         let symbol_tokens: HashSet<String> = tokenize_code_terms(&record.symbol).into_iter().collect();
 
+        let symbol_is_compound = symbol_lower
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || c == '_'));
         let exact_symbol_hit = !symbol_lower.is_empty()
-            && (query_tokens.contains(&symbol_lower) || query_lower.contains(&symbol_lower));
+            && (query_tokens.contains(&symbol_lower)
+                || (symbol_is_compound && query_lower.contains(&symbol_lower)));
         if exact_symbol_hit {
             bonus += match phase {
                 SearchPhase::Repair => self.weights.exact_symbol_repair_bonus,
@@ -173,17 +177,28 @@ impl LexicalSymbolReranker {
                 // Count distinct exact error_tag matches so records matching BOTH an
                 // exception class and a specific diagnostic code/phrase outrank records
                 // matching only a generic exception name.
-                let mut exact_tag_matches = 0usize;
+                let mut specific_tag_matches = 0usize;
+                let mut generic_tag_matches = 0usize;
                 let mut seen_exact: HashSet<String> = HashSet::new();
                 let mut subtoken_tag_score = 0.0f32;
 
                 for tag in &record.error_tags {
                     let tag_lower = tag.to_ascii_lowercase();
-                    if !tag_lower.is_empty()
-                        && (query_tokens.contains(&tag_lower) || query_lower.contains(&tag_lower))
-                    {
-                        if seen_exact.insert(tag_lower) {
-                            exact_tag_matches += 1;
+                    if tag_lower.is_empty() {
+                        continue;
+                    }
+                    let tag_is_phrase_or_slug = tag_lower
+                        .chars()
+                        .any(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+                    let exact_matched = query_tokens.contains(&tag_lower)
+                        || (tag_is_phrase_or_slug && query_lower.contains(&tag_lower));
+                    if exact_matched {
+                        if seen_exact.insert(tag_lower.clone()) {
+                            if is_generic_stdlib_exception(&tag_lower) {
+                                generic_tag_matches += 1;
+                            } else {
+                                specific_tag_matches += 1;
+                            }
                         }
                         continue;
                     }
@@ -202,10 +217,19 @@ impl LexicalSymbolReranker {
                     }
                 }
 
-                if exact_tag_matches > 0 {
-                    let extra = (exact_tag_matches.saturating_sub(1)).min(3) as f32;
+                if specific_tag_matches > 0 {
+                    let extra = (specific_tag_matches.saturating_sub(1)).min(3) as f32;
                     bonus += self.weights.repair_exact_error_tag_bonus
                         + extra * (self.weights.repair_exact_error_tag_bonus * 0.5);
+                    if generic_tag_matches > 0 {
+                        bonus += self.weights.repair_exact_error_tag_bonus * 0.25;
+                    }
+                } else if generic_tag_matches > 0 {
+                    // Generic stdlib exception names (e.g. ImportError, ValueError) receive a
+                    // reduced weight when neither the record's symbol nor any specific tag matched,
+                    // avoiding false promotions of unrelated entries.
+                    let scale = if exact_symbol_hit { 0.85 } else { 0.35 };
+                    bonus += self.weights.repair_exact_error_tag_bonus * scale;
                 } else if subtoken_tag_score > 0.0 {
                     bonus += self.weights.repair_subtoken_error_tag_bonus * subtoken_tag_score;
                 }
@@ -218,6 +242,20 @@ impl LexicalSymbolReranker {
 
         bonus
     }
+}
+
+fn is_generic_stdlib_exception(lower_tag: &str) -> bool {
+    matches!(
+        lower_tag,
+        "importerror"
+            | "valueerror"
+            | "typeerror"
+            | "keyerror"
+            | "runtimeerror"
+            | "assertionerror"
+            | "exception"
+            | "error"
+    )
 }
 
 #[cfg(test)]
