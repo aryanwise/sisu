@@ -1,13 +1,18 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::sisu_execution::ast::{inspect_file_symbols, inspect_imported_symbols};
 use crate::sisu_execution::{
-    ExecutionLlm, extract_json_block, is_path_locked, normalize_rel_path,
+    ExecutionLlm, ExecutionPhase, LlmRequestOptions, extract_json_block,
+    format_raw_response_preview, is_path_locked, normalize_rel_path,
 };
 use crate::sisu_search::{PlanHit, SearchFilter, SisuSearchEngine};
+use crate::sisu_specs::prompts::{
+    ModelPromptProfile, plan_phase_guidance, replan_correction_guidance,
+};
 use crate::sisu_specs::workspace_state::{WorkspaceSpec, WorkspaceState, save_workspace_state};
 
 /// Configuration controlling bounded milestone planning and Plan-mode retrieval.
@@ -17,6 +22,8 @@ pub struct PlanConfig {
     pub max_milestones: usize,
     /// Number of lightweight metadata hits requested from `sisu_search::plan_lookup`.
     pub plan_top_k: usize,
+    /// Maximum bounded re-plan retries when JSON parsing or `validate_plan` rejects a plan.
+    pub max_replan_retries: usize,
 }
 
 impl Default for PlanConfig {
@@ -24,6 +31,7 @@ impl Default for PlanConfig {
         Self {
             max_milestones: 8,
             plan_top_k: 6,
+            max_replan_retries: 1,
         }
     }
 }
@@ -38,7 +46,7 @@ pub struct PlannedMilestone {
     pub description: String,
     /// Permitted project-relative file paths this milestone is allowed to edit/create.
     pub target_files: Vec<String>,
-    /// Symbols that MUST exist with non-stub bodies in `target_files` before advancing.
+    /// Locally declared symbols that MUST exist with non-stub bodies in `target_files` before advancing.
     pub expected_symbols: Vec<String>,
     /// Optional `index_id`s selected from `plan_lookup` to fetch in `build/` via `build_fetch`.
     #[serde(default)]
@@ -52,21 +60,40 @@ pub struct MilestonePlan {
     pub milestones: Vec<PlannedMilestone>,
     pub retrieved_plan_hits: Vec<PlanHit>,
     pub plan_log_ids: Vec<i64>,
+    #[serde(default)]
+    pub replan_attempts: usize,
 }
 
-/// Deterministic failure reason emitted by [`validate_plan`].
+/// Deterministic failure reason emitted by [`validate_plan`] / [`validate_plan_with_context`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanGateViolation {
     EmptyPlan,
-    TooManyMilestones { count: usize, max: usize },
-    EmptyMilestoneId { index: usize },
-    DuplicateMilestoneId { id: String },
-    EmptyTargetFiles { milestone_id: String },
-    EmptyExpectedSymbols { milestone_id: String },
+    TooManyMilestones {
+        count: usize,
+        max: usize,
+    },
+    EmptyMilestoneId {
+        index: usize,
+    },
+    DuplicateMilestoneId {
+        id: String,
+    },
+    EmptyTargetFiles {
+        milestone_id: String,
+    },
+    EmptyExpectedSymbols {
+        milestone_id: String,
+    },
     InvalidOrLockedTargetPath {
         milestone_id: String,
         path: String,
         reason: String,
+    },
+    ImportedExpectedSymbol {
+        milestone_id: String,
+        symbol: String,
+        file: String,
+        local_declarations: Vec<String>,
     },
     UnknownShardIndexId {
         milestone_id: String,
@@ -86,7 +113,10 @@ impl std::fmt::Display for PlanGateViolation {
             }
             Self::DuplicateMilestoneId { id } => write!(f, "duplicate milestone id '{id}'"),
             Self::EmptyTargetFiles { milestone_id } => {
-                write!(f, "milestone '{milestone_id}' must declare at least one target_file")
+                write!(
+                    f,
+                    "milestone '{milestone_id}' must declare at least one target_file"
+                )
             }
             Self::EmptyExpectedSymbols { milestone_id } => {
                 write!(
@@ -102,6 +132,25 @@ impl std::fmt::Display for PlanGateViolation {
                 f,
                 "milestone '{milestone_id}' target path '{path}' rejected: {reason}"
             ),
+            Self::ImportedExpectedSymbol {
+                milestone_id,
+                symbol,
+                file,
+                local_declarations,
+            } => {
+                if local_declarations.is_empty() {
+                    write!(
+                        f,
+                        "milestone '{milestone_id}' lists imported symbol '{symbol}' from '{file}' in expected_symbols; list ONLY locally declared classes, functions, structs, or enums"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "milestone '{milestone_id}' lists imported symbol '{symbol}' from '{file}' in expected_symbols; list ONLY locally declared symbols (e.g. {})",
+                        local_declarations.join(", ")
+                    )
+                }
+            }
             Self::UnknownShardIndexId {
                 milestone_id,
                 index_id,
@@ -119,7 +168,8 @@ struct RawPlanPayload {
 }
 
 /// Generates and deterministically validates bounded milestone plans using
-/// Plan-mode metadata retrieval (`sisu_search::plan_lookup`) and a `rig` agent.
+/// Plan-mode metadata retrieval (`sisu_search::plan_lookup`), shared model-aware
+/// prompts (`sisu_specs::prompts`), and 1-shot bounded re-plan recovery.
 pub struct PlanGenerator {
     config: PlanConfig,
 }
@@ -130,7 +180,8 @@ impl PlanGenerator {
     }
 
     /// Generate a milestone plan for `workspace_spec.goal`, validate it through
-    /// the deterministic plan gate, and register the milestones in `state.toml`.
+    /// the deterministic plan gate (retrying once with actionable diagnostics if
+    /// rejected), and register the milestones in `state.toml`.
     pub async fn generate_and_validate(
         &self,
         project_dir: &Path,
@@ -140,56 +191,364 @@ impl PlanGenerator {
         llm: &dyn ExecutionLlm,
         state: &mut WorkspaceState,
     ) -> Result<MilestonePlan> {
-        // 1. Plan-mode retrieval: metadata only (`index_id`, `symbol`, `desc`, `helper`, NO `code`).
-        let lookup = search.plan_lookup(
+        let profile = ModelPromptProfile::from_workspace_spec(workspace_spec);
+
+        // 1. Multi-clause Plan-mode retrieval: metadata only (`index_id`, `symbol`, `desc`, `helper`, NO `code`).
+        let (plan_hits, plan_log_ids) = multi_clause_plan_lookup(
             &workspace_spec.goal,
             search_filter,
+            search,
             self.config.plan_top_k,
         )?;
-        let plan_log_ids = vec![lookup.log_id];
 
-        // 2. Prompt the LLM with compact Plan metadata + locked paths constraints.
-        let prompt = build_plan_prompt(
+        let base_prompt = build_plan_prompt(
             workspace_spec,
-            &lookup.hits,
+            &plan_hits,
             self.config.max_milestones,
         );
-        let raw_response = llm
-            .complete(&prompt)
-            .await
-            .context("LLM failed while generating milestone plan")?;
 
-        let milestones = parse_plan_response(&raw_response)?;
+        let total_attempts = 1 + self.config.max_replan_retries;
+        let mut current_prompt = base_prompt.clone();
+        let mut last_error_msg = String::new();
 
-        // 3. Deterministic plan gate BEFORE any file edits or execution begin.
-        let violations = validate_plan(
-            &milestones,
-            &workspace_spec.locked_paths,
-            search,
-            self.config.max_milestones,
-        )?;
-        if !violations.is_empty() {
-            let joined = violations
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ");
-            bail!("plan gate rejected milestone plan: {joined}");
+        for attempt in 0..total_attempts {
+            let raw_response = match llm
+                .complete_with_options(&current_prompt, LlmRequestOptions::for_phase(ExecutionPhase::Plan))
+                .await
+                .context("LLM failed while generating milestone plan")
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    state.record_phase_failure(
+                        None,
+                        ExecutionPhase::Plan.as_str(),
+                        err.to_string(),
+                        None,
+                        false,
+                    );
+                    let _ = save_workspace_state(project_dir, state);
+                    return Err(err);
+                }
+            };
+
+            let milestones = match parse_plan_response(&raw_response) {
+                Ok(m) => m,
+                Err(err) => {
+                    last_error_msg = format!("failed to parse milestone plan JSON: {err}");
+                    if attempt + 1 < total_attempts {
+                        let guidance =
+                            replan_correction_guidance(&profile, std::slice::from_ref(&last_error_msg));
+                        current_prompt = format!("{guidance}\n\n{base_prompt}");
+                        continue;
+                    }
+                    state.record_phase_failure(
+                        None,
+                        ExecutionPhase::Plan.as_str(),
+                        &last_error_msg,
+                        None,
+                        false,
+                    );
+                    let _ = save_workspace_state(project_dir, state);
+                    bail!("{last_error_msg}");
+                }
+            };
+
+            // 2. Deterministic plan gate BEFORE any file edits or execution begin.
+            let violations = validate_plan_with_context(
+                Some(project_dir),
+                &milestones,
+                &workspace_spec.locked_paths,
+                search,
+                self.config.max_milestones,
+            )?;
+
+            if violations.is_empty() {
+                // 3. Register validated milestones in `.sisu/state.toml`.
+                for m in &milestones {
+                    state.upsert_milestone(m.id.clone(), m.title.clone());
+                }
+                save_workspace_state(project_dir, state)?;
+
+                return Ok(MilestonePlan {
+                    goal: workspace_spec.goal.clone(),
+                    milestones,
+                    retrieved_plan_hits: plan_hits,
+                    plan_log_ids,
+                    replan_attempts: attempt,
+                });
+            }
+
+            let violation_strings: Vec<String> =
+                violations.iter().map(ToString::to_string).collect();
+            last_error_msg = format!(
+                "plan gate rejected milestone plan: {}",
+                violation_strings.join("; ")
+            );
+
+            if attempt + 1 < total_attempts {
+                let guidance = replan_correction_guidance(&profile, &violation_strings);
+                current_prompt = format!("{guidance}\n\n{base_prompt}");
+                continue;
+            }
         }
 
-        // 4. Register validated milestones in `.sisu/state.toml`.
-        for m in &milestones {
-            state.upsert_milestone(m.id.clone(), m.title.clone());
-        }
-        save_workspace_state(project_dir, state)?;
-
-        Ok(MilestonePlan {
-            goal: workspace_spec.goal.clone(),
-            milestones,
-            retrieved_plan_hits: lookup.hits,
-            plan_log_ids,
-        })
+        state.record_phase_failure(
+            None,
+            ExecutionPhase::Plan.as_str(),
+            &last_error_msg,
+            None,
+            false,
+        );
+        let _ = save_workspace_state(project_dir, state);
+        bail!("{last_error_msg}")
     }
+}
+
+/// Extract distinct substantive requirement clauses from a multi-part goal
+/// (numbered `(1)`, `(2)`, `(3)`, `1)`, `2)`, bullet lines, or multi-sentence
+/// goals) while stripping negative file-lock instructions (`Do not modify ...`).
+pub fn extract_goal_clauses(goal: &str) -> Vec<String> {
+    let trimmed = goal.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    // 1. Check for inline numbered markers like `(1) ... (2) ... (3) ...`.
+    let mut marker_starts: Vec<usize> = Vec::new();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'(' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 && j < bytes.len() && bytes[j] == b')' {
+                let before_ok = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b':';
+                if before_ok {
+                    marker_starts.push(i);
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let raw_clauses: Vec<String> = if marker_starts.len() >= 2 {
+        let mut out = Vec::new();
+        for (idx, &start) in marker_starts.iter().enumerate() {
+            let end = marker_starts.get(idx + 1).copied().unwrap_or(trimmed.len());
+            let slice = trimmed[start..end].trim();
+            // Strip leading `(N)` marker cleanly.
+            let body = slice
+                .find(')')
+                .map(|p| slice[p + 1..].trim())
+                .unwrap_or(slice);
+            if !body.is_empty() {
+                out.push(strip_negative_lock_sentences(body));
+            }
+        }
+        out
+    } else {
+        // 2. Check multi-line bullet/numbered lists.
+        let lines: Vec<&str> = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.len() >= 2 {
+            lines
+                .into_iter()
+                .map(strip_bullet_or_number_prefix)
+                .map(strip_negative_lock_sentences)
+                .collect()
+        } else {
+            // 3. Fall back to distinct sentences separated by `. ` or `; `.
+            split_sentences(trimmed)
+                .into_iter()
+                .map(|s| strip_negative_lock_sentences(&s))
+                .collect()
+        }
+    };
+
+    raw_clauses
+        .into_iter()
+        .map(|c| c.trim().to_owned())
+        .filter(|c| c.len() >= 18 && !is_negative_lock_instruction(c))
+        .take(6)
+        .collect()
+}
+
+fn strip_bullet_or_number_prefix(line: &str) -> &str {
+    let s = line.trim_start();
+    if let Some(rest) = s
+        .strip_prefix("- ")
+        .or_else(|| s.strip_prefix("* "))
+        .or_else(|| s.strip_prefix("• "))
+    {
+        return rest.trim();
+    }
+    let bytes = s.as_bytes();
+    let mut digits = 0;
+    while digits < bytes.len() && bytes[digits].is_ascii_digit() {
+        digits += 1;
+    }
+    if digits > 0 && digits < bytes.len() && matches!(bytes[digits], b'.' | b')') {
+        return s[digits + 1..].trim();
+    }
+    s
+}
+
+fn split_sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if (bytes[i] == b'.' || bytes[i] == b';') && bytes[i + 1].is_ascii_whitespace() {
+            // Avoid splitting version numbers (`v2.14`) or file names (`src/foo.py`).
+            let prev_is_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+            let next_after_space = text[i + 1..].trim_start().as_bytes().first().copied();
+            let looks_like_sentence_end =
+                bytes[i] == b';' || (!prev_is_digit && next_after_space.is_some_and(|b| b.is_ascii_uppercase() || b == b'('));
+            if looks_like_sentence_end {
+                let seg = text[start..=i].trim();
+                if !seg.is_empty() {
+                    out.push(seg.to_owned());
+                }
+                start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_owned());
+    }
+    out
+}
+
+fn is_negative_lock_instruction(clause: &str) -> bool {
+    let lower = clause.trim().to_ascii_lowercase();
+    lower.starts_with("do not modify")
+        || lower.starts_with("don't modify")
+        || lower.starts_with("never modify")
+        || lower.starts_with("do not edit")
+        || lower.starts_with("never edit")
+        || lower.starts_with("do not touch")
+}
+
+fn strip_negative_lock_sentences(text: &str) -> String {
+    let parts = split_sentences(text);
+    if parts.len() <= 1 {
+        return text.trim().to_owned();
+    }
+    parts
+        .into_iter()
+        .filter(|s| !is_negative_lock_instruction(s))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Perform coverage-preserving Plan-mode lookup across both the full goal and
+/// individual goal clauses so secondary requirements are never crowded out of
+/// `top_k` results.
+pub fn multi_clause_plan_lookup(
+    goal: &str,
+    search_filter: &SearchFilter,
+    search: &SisuSearchEngine,
+    top_k: usize,
+) -> Result<(Vec<PlanHit>, Vec<i64>)> {
+    let mut log_ids = Vec::new();
+    let full_res = search.plan_lookup(goal, search_filter, top_k)?;
+    log_ids.push(full_res.log_id);
+
+    let clauses = extract_goal_clauses(goal);
+    if clauses.len() < 2 || top_k == 0 {
+        return Ok((full_res.hits, log_ids));
+    }
+
+    let mut per_clause_hits: Vec<Vec<PlanHit>> = Vec::with_capacity(clauses.len());
+    for clause in &clauses {
+        let res = search.plan_lookup(clause, search_filter, 3)?;
+        log_ids.push(res.log_id);
+        per_clause_hits.push(res.hits);
+    }
+
+    // Track best observed score per index_id across full-goal + clause queries.
+    let mut best_by_id: BTreeMap<String, PlanHit> = BTreeMap::new();
+    for hit in full_res
+        .hits
+        .iter()
+        .chain(per_clause_hits.iter().flat_map(|v| v.iter()))
+    {
+        best_by_id
+            .entry(hit.index_id.clone())
+            .and_modify(|existing| {
+                if hit.score > existing.score {
+                    *existing = hit.clone();
+                }
+            })
+            .or_insert_with(|| hit.clone());
+    }
+
+    let mut selected: Vec<PlanHit> = Vec::with_capacity(top_k);
+    let mut seen: HashSet<String> = HashSet::new();
+
+    // Pass 1 (Coverage guarantee): select the top unique hit from each clause first.
+    for clause_hits in &per_clause_hits {
+        if selected.len() >= top_k {
+            break;
+        }
+        if let Some(hit) = clause_hits.iter().find(|h| !seen.contains(&h.index_id)) {
+            seen.insert(hit.index_id.clone());
+            selected.push(
+                best_by_id
+                    .get(&hit.index_id)
+                    .cloned()
+                    .unwrap_or_else(|| hit.clone()),
+            );
+        }
+    }
+
+    // Pass 2: fill remaining slots from full-goal hits in rank order.
+    for hit in &full_res.hits {
+        if selected.len() >= top_k {
+            break;
+        }
+        if seen.insert(hit.index_id.clone()) {
+            selected.push(
+                best_by_id
+                    .get(&hit.index_id)
+                    .cloned()
+                    .unwrap_or_else(|| hit.clone()),
+            );
+        }
+    }
+
+    // Pass 3: fill any leftover slots with highest-scoring remaining clause hits.
+    if selected.len() < top_k {
+        let mut leftovers: Vec<PlanHit> = best_by_id
+            .into_values()
+            .filter(|h| !seen.contains(&h.index_id))
+            .collect();
+        leftovers.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.index_id.cmp(&b.index_id))
+        });
+        for hit in leftovers {
+            if selected.len() >= top_k {
+                break;
+            }
+            if seen.insert(hit.index_id.clone()) {
+                selected.push(hit);
+            }
+        }
+    }
+
+    Ok((selected, log_ids))
 }
 
 /// Deterministic plan gate: validates every milestone before execution starts.
@@ -201,6 +560,19 @@ impl PlanGenerator {
 ///    `locked_paths` (`tests/`, `.sisu/`, `.git/`).
 /// 4. Every referenced `shard_index_id` actually exists in SQLite (`SearchDb`).
 pub fn validate_plan(
+    milestones: &[PlannedMilestone],
+    locked_paths: &[String],
+    search: &SisuSearchEngine,
+    max_milestones: usize,
+) -> Result<Vec<PlanGateViolation>> {
+    validate_plan_with_context(None, milestones, locked_paths, search, max_milestones)
+}
+
+/// Workspace-aware deterministic plan gate that also inspects existing
+/// `target_files` on disk via Tree-sitter to reject plans listing imported
+/// external symbols in `expected_symbols`.
+pub fn validate_plan_with_context(
+    project_dir: Option<&Path>,
     milestones: &[PlannedMilestone],
     locked_paths: &[String],
     search: &SisuSearchEngine,
@@ -235,15 +607,13 @@ pub fn validate_plan(
                 milestone_id: id.to_owned(),
             });
         }
-        if m.expected_symbols
-            .iter()
-            .all(|s| s.trim().is_empty())
-        {
+        if m.expected_symbols.iter().all(|s| s.trim().is_empty()) {
             violations.push(PlanGateViolation::EmptyExpectedSymbols {
                 milestone_id: id.to_owned(),
             });
         }
 
+        let mut valid_rel_targets = Vec::new();
         for raw_path in &m.target_files {
             match normalize_rel_path(raw_path) {
                 Err(err) => {
@@ -259,6 +629,61 @@ pub fn validate_plan(
                             milestone_id: id.to_owned(),
                             path: raw_path.clone(),
                             reason: "path is locked and cannot be modified".to_owned(),
+                        });
+                    } else {
+                        valid_rel_targets.push(rel);
+                    }
+                }
+            }
+        }
+
+        // Check existing target files on disk so imported external symbols are caught
+        // deterministically before Build runs.
+        if let Some(proj) = project_dir {
+            let mut imported_by_file: Vec<(String, HashSet<String>, Vec<String>)> = Vec::new();
+            for rel in &valid_rel_targets {
+                let full = proj.join(rel);
+                if !full.is_file() {
+                    continue;
+                }
+                let Ok(src) = std::fs::read_to_string(&full) else {
+                    continue;
+                };
+                let imports: HashSet<String> = inspect_imported_symbols(&full, &src)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+                let locals: Vec<String> = inspect_file_symbols(&full, &src)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|s| s.name)
+                    .collect();
+                if !imports.is_empty() {
+                    imported_by_file.push((rel.clone(), imports, locals));
+                }
+            }
+
+            if !imported_by_file.is_empty() {
+                for expected in &m.expected_symbols {
+                    let sym = expected.trim();
+                    if sym.is_empty() {
+                        continue;
+                    }
+                    let is_declared_anywhere = imported_by_file
+                        .iter()
+                        .any(|(_, _, locals)| locals.iter().any(|l| l == sym));
+                    if is_declared_anywhere {
+                        continue;
+                    }
+                    if let Some((file, _, locals)) = imported_by_file
+                        .iter()
+                        .find(|(_, imports, _)| imports.contains(sym))
+                    {
+                        violations.push(PlanGateViolation::ImportedExpectedSymbol {
+                            milestone_id: id.to_owned(),
+                            symbol: sym.to_owned(),
+                            file: file.clone(),
+                            local_declarations: locals.clone(),
                         });
                     }
                 }
@@ -282,12 +707,16 @@ pub fn validate_plan(
     Ok(violations)
 }
 
-/// Build the compact Plan-mode prompt containing ONLY metadata hits (no code).
+/// Build the compact Plan-mode prompt composed from shared `sisu_specs::prompts`
+/// guidance and Plan-mode metadata hits (no full `code`).
 pub fn build_plan_prompt(
     workspace_spec: &WorkspaceSpec,
     plan_hits: &[PlanHit],
     max_milestones: usize,
 ) -> String {
+    let profile = ModelPromptProfile::from_workspace_spec(workspace_spec);
+    let guidance = plan_phase_guidance(&profile, max_milestones);
+
     let mut catalog = String::new();
     if plan_hits.is_empty() {
         catalog.push_str("  (no shard metadata hits available)\n");
@@ -307,16 +736,17 @@ pub fn build_plan_prompt(
 
     format!(
         "\
-Create an ordered, bounded execution plan (at most {max_milestones} milestones) as strict JSON.
+{guidance}
+
 Goal: {goal}
 Language: {lang}
 Framework: {framework_line}
 Verification commands: {verify}
 Locked paths (FORBIDDEN in target_files): {locked}
 
-Available shard metadata (Plan mode — reference ONLY listed index_ids, never invent IDs):
+Shard metadata (Plan mode — reference ONLY listed index_ids):
 {catalog}
-Return ONLY valid JSON matching:
+Required JSON schema:
 {{
   \"milestones\": [
     {{
@@ -324,7 +754,7 @@ Return ONLY valid JSON matching:
       \"title\": \"Short milestone title\",
       \"description\": \"Concrete implementation scope\",
       \"target_files\": [\"src/module.ext\"],
-      \"expected_symbols\": [\"symbol_name\"],
+      \"expected_symbols\": [\"LocallyDeclaredSymbol\"],
       \"shard_index_ids\": [\"optional_existing_index_id\"]
     }}
   ]
@@ -338,8 +768,12 @@ Return ONLY valid JSON matching:
 
 fn parse_plan_response(raw: &str) -> Result<Vec<PlannedMilestone>> {
     let json_str = extract_json_block(raw)?;
-    let mut payload: RawPlanPayload = serde_json::from_str(json_str)
-        .context("failed to deserialize milestone plan JSON from LLM response")?;
+    let mut payload: RawPlanPayload = serde_json::from_str(json_str).map_err(|err| {
+        anyhow::anyhow!(
+            "failed to deserialize milestone plan JSON from LLM response: {err} ({})",
+            format_raw_response_preview(raw)
+        )
+    })?;
 
     for m in &mut payload.milestones {
         m.id = m.id.trim().to_owned();

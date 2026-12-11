@@ -244,6 +244,228 @@ pub fn inspect_file_symbols(path: &Path, source: &str) -> Result<Vec<InspectedSy
     Ok(symbols)
 }
 
+/// Inspect all imported symbol identifiers in `source` (Python `import` / `from ... import`,
+/// Rust `use ...`, TypeScript `import ...`) so `plan/` and `checker/` can cleanly
+/// distinguish imported external symbols from locally declared symbols.
+pub fn inspect_imported_symbols(
+    path: &Path,
+    source: &str,
+) -> Result<Vec<String>, AstParserError> {
+    let (lang, tree) = parse_source(path, source)?;
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    collect_imported_symbol_names(tree.root_node(), lang, source.as_bytes(), &mut seen, &mut out);
+    Ok(out)
+}
+
+fn collect_imported_symbol_names(
+    root: Node<'_>,
+    lang: AstLanguage,
+    bytes: &[u8],
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    let mut push_name = |raw: &str| {
+        let cleaned = raw.trim();
+        if !cleaned.is_empty()
+            && !matches!(cleaned, "*" | "self" | "super" | "crate" | "as" | "from" | "import")
+            && seen.insert(cleaned.to_owned())
+        {
+            out.push(cleaned.to_owned());
+        }
+    };
+
+    let mut cursor = root.walk();
+    if !cursor.goto_first_child() {
+        return;
+    }
+
+    loop {
+        let child = cursor.node();
+        match lang {
+            AstLanguage::Python => match child.kind() {
+                "import_from_statement" => {
+                    // `from pkg.sub import A, B as C` -> collect imported `name` children only
+                    // (excluding `module_name`).
+                    let mut inner = child.walk();
+                    if inner.goto_first_child() {
+                        let mut past_import_kw = false;
+                        loop {
+                            let n = inner.node();
+                            if n.kind() == "import" {
+                                past_import_kw = true;
+                            } else if past_import_kw && n.is_named() {
+                                extract_python_import_target(n, bytes, &mut push_name);
+                            }
+                            if !inner.goto_next_sibling() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                "import_statement" => {
+                    let mut inner = child.walk();
+                    if inner.goto_first_child() {
+                        loop {
+                            let n = inner.node();
+                            if n.is_named() {
+                                extract_python_import_target(n, bytes, &mut push_name);
+                            }
+                            if !inner.goto_next_sibling() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            AstLanguage::Rust => {
+                if child.kind() == "use_declaration" {
+                    extract_rust_use_leaf_names(child, bytes, &mut push_name);
+                }
+            }
+            AstLanguage::TypeScript | AstLanguage::Tsx => {
+                if child.kind() == "import_statement" {
+                    extract_ts_import_names(child, bytes, &mut push_name);
+                }
+            }
+        }
+        if !cursor.goto_next_sibling() {
+            break;
+        }
+    }
+}
+
+fn extract_python_import_target(node: Node<'_>, bytes: &[u8], push: &mut impl FnMut(&str)) {
+    match node.kind() {
+        "aliased_import" => {
+            if let Some(orig) = node.child_by_field_name("name") {
+                if let Ok(txt) = orig.utf8_text(bytes) {
+                    push(txt.rsplit('.').next().unwrap_or(txt));
+                }
+            }
+            if let Some(alias) = node.child_by_field_name("alias") {
+                if let Ok(txt) = alias.utf8_text(bytes) {
+                    push(txt);
+                }
+            }
+        }
+        "dotted_name" | "identifier" => {
+            if let Ok(txt) = node.utf8_text(bytes) {
+                push(txt.rsplit('.').next().unwrap_or(txt));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_rust_use_leaf_names(node: Node<'_>, bytes: &[u8], push: &mut impl FnMut(&str)) {
+    match node.kind() {
+        "use_as_clause" => {
+            if let Some(alias) = node.child_by_field_name("alias") {
+                if let Ok(txt) = alias.utf8_text(bytes) {
+                    push(txt);
+                }
+            }
+            if let Some(path) = node.child_by_field_name("path") {
+                if let Ok(txt) = path.utf8_text(bytes) {
+                    push(txt.rsplit("::").next().unwrap_or(txt));
+                }
+            }
+        }
+        "scoped_identifier" => {
+            if let Some(name) = node.child_by_field_name("name") {
+                if let Ok(txt) = name.utf8_text(bytes) {
+                    push(txt);
+                }
+            }
+        }
+        "identifier" => {
+            if let Ok(txt) = node.utf8_text(bytes) {
+                push(txt);
+            }
+        }
+        _ => {
+            let mut cursor = node.walk();
+            if cursor.goto_first_child() {
+                loop {
+                    let c = cursor.node();
+                    if c.is_named() {
+                        // Inside `scoped_use_list`, skip the `path` prefix and descend only into `list`.
+                        if node.kind() == "scoped_use_list"
+                            && node.child_by_field_name("path").is_some_and(|p| p.id() == c.id())
+                        {
+                            // skip module prefix path
+                        } else {
+                            extract_rust_use_leaf_names(c, bytes, push);
+                        }
+                    }
+                    if !cursor.goto_next_sibling() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extract_ts_import_names(node: Node<'_>, bytes: &[u8], push: &mut impl FnMut(&str)) {
+    match node.kind() {
+        "import_specifier" => {
+            if let Some(name) = node.child_by_field_name("name") {
+                if let Ok(txt) = name.utf8_text(bytes) {
+                    push(txt);
+                }
+            }
+            if let Some(alias) = node.child_by_field_name("alias") {
+                if let Ok(txt) = alias.utf8_text(bytes) {
+                    push(txt);
+                }
+            }
+        }
+        "namespace_import" => {
+            let mut cursor = node.walk();
+            if cursor.goto_first_child() {
+                loop {
+                    let c = cursor.node();
+                    if c.kind() == "identifier" {
+                        if let Ok(txt) = c.utf8_text(bytes) {
+                            push(txt);
+                        }
+                    }
+                    if !cursor.goto_next_sibling() {
+                        break;
+                    }
+                }
+            }
+        }
+        "identifier" => {
+            if node
+                .parent()
+                .is_some_and(|p| p.kind() == "import_clause")
+            {
+                if let Ok(txt) = node.utf8_text(bytes) {
+                    push(txt);
+                }
+            }
+        }
+        _ => {
+            let mut cursor = node.walk();
+            if cursor.goto_first_child() {
+                loop {
+                    let c = cursor.node();
+                    if c.is_named() && c.kind() != "string" {
+                        extract_ts_import_names(c, bytes, push);
+                    }
+                    if !cursor.goto_next_sibling() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Verify that `expected_symbol` exists in `symbols` with a non-stub implementation.
 /// Matches either exact `name` or exact `qualified_name` (also supporting `::` vs `.`
 /// container notation).

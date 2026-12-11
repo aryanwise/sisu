@@ -7,23 +7,19 @@ use crate::sisu_execution::ast::check_syntax;
 use crate::sisu_execution::checker::{CheckReport, MilestoneChecker};
 use crate::sisu_execution::plan::PlannedMilestone;
 use crate::sisu_execution::{
-    ExecutionLlm, RigLlmClient, apply_edits_safely, extract_json_block, parse_edit_batch_response,
+    ExecutionLlm, ExecutionPhase, LlmRequestOptions, RigLlmClient, apply_edits_safely,
+    extract_json_block, format_raw_response_preview, parse_edit_batch_response,
 };
 use crate::sisu_search::SisuSearchEngine;
 use crate::sisu_specs::language_config::LanguageConfig;
 use crate::sisu_specs::models_config::ModelConfig;
+pub use crate::sisu_specs::prompts::BASE_JUDGE_SYSTEM_PROMPT;
+use crate::sisu_specs::prompts::{
+    ModelPromptProfile, build_judge_system_prompt, judge_review_guidance, judge_revision_guidance,
+};
 use crate::sisu_specs::shadow_git::ShadowGit;
 use crate::sisu_specs::sisu_home::SisuHome;
 use crate::sisu_specs::workspace_state::{WorkspaceSpec, WorkspaceState};
-
-/// Base system prompt used when constructing a dedicated judge `rig::Agent` or
-/// framing judge prompts when reusing the primary agent.
-pub const BASE_JUDGE_SYSTEM_PROMPT: &str = "\
-You are sisu's post-verification code judge.
-The deterministic checker and tests already passed, so focus strictly on semantic alignment with the user's goal:
-- Catch hardcoded test outputs, brittle shortcuts, stubbed edge cases, or ignored requirements.
-- Approve cleanly when the implementation genuinely satisfies the milestone intent.
-- Respond ONLY with strict JSON.";
 
 /// Optional configuration for post-checker semantic judging.
 #[derive(Debug, Clone, Default)]
@@ -65,12 +61,15 @@ impl JudgeConfig {
         }
     }
 
-    /// Compose the judge system prompt from [`BASE_JUDGE_SYSTEM_PROMPT`] and optional user criteria.
+    /// Compose the judge system prompt from shared `sisu_specs::prompts`
+    /// ([`BASE_JUDGE_SYSTEM_PROMPT`], model profile, and optional user criteria).
     pub fn build_system_prompt(&self) -> String {
-        match self.user_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(extra) => format!("{BASE_JUDGE_SYSTEM_PROMPT}\n\nAdditional user judge instructions:\n{extra}"),
-            None => BASE_JUDGE_SYSTEM_PROMPT.to_owned(),
-        }
+        let profile = self
+            .separate_model
+            .as_ref()
+            .map(ModelPromptProfile::from_model_config)
+            .unwrap_or_default();
+        build_judge_system_prompt(&profile, self.user_prompt.as_deref())
     }
 
     /// Instantiate a dedicated [`RigLlmClient`] if `separate_model` is configured.
@@ -79,8 +78,7 @@ impl JudgeConfig {
             return Ok(None);
         };
         let sys = self.build_system_prompt();
-        let agent = model.build_agent_with_home(&sys, home)?;
-        Ok(Some(RigLlmClient::new(agent)))
+        Ok(Some(RigLlmClient::from_model_config(model, &sys, home)?))
     }
 }
 
@@ -155,7 +153,7 @@ impl MilestoneJudge {
             &target_contents,
         );
         let raw_verdict = judge_llm
-            .complete(&judge_prompt)
+            .complete_with_options(&judge_prompt, LlmRequestOptions::for_phase(ExecutionPhase::Judge))
             .await
             .context("judge LLM failed while reviewing milestone")?;
         let initial_verdict = parse_judge_verdict(&raw_verdict)?;
@@ -179,7 +177,10 @@ impl MilestoneJudge {
             &target_contents,
         );
         let raw_revision = builder_llm
-            .complete(&revision_prompt)
+            .complete_with_options(
+                &revision_prompt,
+                LlmRequestOptions::for_phase(ExecutionPhase::JudgeRevision),
+            )
             .await
             .context("builder LLM failed during bounded judge revision")?;
 
@@ -277,7 +278,13 @@ impl MilestoneJudge {
             &updated_diff,
             &updated_targets,
         );
-        let final_verdict = match judge_llm.complete(&followup_prompt).await {
+        let final_verdict = match judge_llm
+            .complete_with_options(
+                &followup_prompt,
+                LlmRequestOptions::for_phase(ExecutionPhase::Judge),
+            )
+            .await
+        {
             Ok(raw) => parse_judge_verdict(&raw).unwrap_or_else(|_| initial_verdict.clone()),
             Err(_) => initial_verdict.clone(),
         };
@@ -306,13 +313,20 @@ fn read_target_files_for_review(
     out
 }
 
-fn build_judge_prompt(
+pub fn build_judge_prompt(
     config: &JudgeConfig,
     workspace_spec: &WorkspaceSpec,
     milestone: &PlannedMilestone,
     diff_patch: &str,
     target_contents: &[(String, String)],
 ) -> String {
+    let profile = config
+        .separate_model
+        .as_ref()
+        .map(ModelPromptProfile::from_model_config)
+        .unwrap_or_else(|| ModelPromptProfile::from_workspace_spec(workspace_spec));
+    let guidance = judge_review_guidance(&profile, config.user_prompt.as_deref());
+
     let mut files_block = String::new();
     for (path, content) in target_contents {
         files_block.push_str(&format!("--- {path} ---\n{content}\n"));
@@ -320,12 +334,12 @@ fn build_judge_prompt(
 
     format!(
         "\
-{sys_prompt}
+{guidance}
 
 Project goal: {goal}
 Milestone `{id}`: {title}
 Milestone description: {desc}
-Expected symbols: {symbols}
+Expected local symbols: {symbols}
 
 Diff relative to prior checkpoint:
 ```diff
@@ -334,14 +348,12 @@ Diff relative to prior checkpoint:
 
 Current target files:
 {files_block}
-Evaluate whether this implementation genuinely fulfills the milestone without hardcoding, test-gaming, or shortcuts.
-Return ONLY valid JSON:
+Required JSON schema:
 {{
   \"approved\": true,
   \"issues\": [],
   \"suggested_revision\": null
 }}",
-        sys_prompt = config.build_system_prompt(),
         goal = workspace_spec.goal,
         id = milestone.id,
         title = milestone.title,
@@ -350,12 +362,15 @@ Return ONLY valid JSON:
     )
 }
 
-fn build_revision_prompt(
+pub fn build_revision_prompt(
     workspace_spec: &WorkspaceSpec,
     milestone: &PlannedMilestone,
     verdict: &JudgeVerdict,
     target_contents: &[(String, String)],
 ) -> String {
+    let profile = ModelPromptProfile::from_workspace_spec(workspace_spec);
+    let guidance = judge_revision_guidance(&profile);
+
     let mut files_block = String::new();
     for (path, content) in target_contents {
         files_block.push_str(&format!("--- {path} ---\n{content}\n"));
@@ -373,10 +388,12 @@ fn build_revision_prompt(
 
     format!(
         "\
-Perform a single bounded revision for milestone `{id}` ({title}) to resolve judge feedback.
+{guidance}
+
+Milestone `{id}`: {title}
 Goal: {goal}
 Permitted target_files: {targets}
-Required non-stub expected_symbols: {symbols}
+Required local non-stub expected_symbols: {symbols}
 Locked paths (FORBIDDEN): {locked}
 
 Judge issues:
@@ -386,15 +403,10 @@ Suggested revision: {suggestion}
 
 Current target files:
 {files_block}
-Return ONLY valid JSON matching:
-{{
-  \"edits\": [
-    {{
-      \"path\": \"relative/path.ext\",
-      \"content\": \"revised file contents\"
-    }}
-  ]
-}}",
+Required output format (raw code, no JSON escaping):
+<<<FILE: relative/path.ext>>>
+<complete revised file contents>
+<<<END_FILE>>>",
         id = milestone.id,
         title = milestone.title,
         goal = workspace_spec.goal,
@@ -406,6 +418,10 @@ Return ONLY valid JSON matching:
 
 pub fn parse_judge_verdict(raw: &str) -> Result<JudgeVerdict> {
     let json_str = extract_json_block(raw)?;
-    serde_json::from_str(json_str)
-        .context("failed to deserialize judge verdict JSON from LLM response")
+    serde_json::from_str(json_str).map_err(|err| {
+        anyhow::anyhow!(
+            "failed to deserialize judge verdict JSON from LLM response: {err} ({})",
+            format_raw_response_preview(raw)
+        )
+    })
 }

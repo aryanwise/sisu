@@ -7,13 +7,13 @@ The **Judge** stage is an optional post-verification semantic reviewer that runs
 ## Workflow
 
 1. **Precondition**: Never runs on failing builds — invoked only after all deterministic `checker/` gates (diff, AST symbols, isolated verification commands) pass and `ShadowGit::snapshot` has recorded the verified passing state.
-2. **Model & Prompt Flexibility (`JudgeConfig`)**
-   - Can either **reuse the primary `ExecutionLlm` / `rig::Agent`** OR attach a **separate `ModelConfig`** (built via `JudgeConfig::build_separate_client(&sisu_home)`).
-   - Combines `BASE_JUDGE_SYSTEM_PROMPT` (checking intent alignment, hardcoded outputs, test-gaming, and shortcuts) with an optional user-defined `user_prompt`.
+2. **Shared Model-Aware Prompts & Model Flexibility (`JudgeConfig`)**
+   - Imports `BASE_JUDGE_SYSTEM_PROMPT`, `build_judge_system_prompt`, `judge_review_guidance`, and `judge_revision_guidance` directly from `crate::sisu_specs::prompts` as the single source of truth (combining base semantic criteria with model-tier output discipline and optional user-defined `user_prompt`).
+   - Applies bounded default `max_tokens` (`512` for Judge verdict, `2048` for optional Judge revision) and can either **reuse the primary `ExecutionLlm` / `rig::Agent`** OR attach a **separate `ModelConfig`** (built via `JudgeConfig::build_separate_client(&sisu_home)`).
 3. **Bounded Revision Guarantee (Max 1 Pass)**
    - Inspects the milestone diff (`ShadowGit::diff_patch_from`) and target files and returns structured JSON `JudgeVerdict { approved, issues, suggested_revision }`.
    - If `approved == true`: milestone finishes cleanly.
-   - If `approved == false`: triggers **at most 1 bounded revision** through the builder LLM, runs Tree-sitter syntax pre-check + permitted-path validation + full `MilestoneChecker::verify_milestone`:
+   - If `approved == false`: triggers **at most 1 bounded revision** through the builder LLM (using `<<<FILE: ...>>> ... <<<END_FILE>>>` blocks with JSON fallback), runs Tree-sitter syntax pre-check + permitted-path validation + full `MilestoneChecker::verify_milestone`:
      - If the revision passes `checker/`: records a fresh snapshot and re-judges once without further loops.
      - If the revision breaks `checker/`: rolls back immediately via `ShadowGit::rollback(passing_snapshot)` so a judge revision can **never** regress a verified passing milestone.
 

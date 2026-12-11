@@ -6,9 +6,11 @@ use anyhow::{Context, Result, bail};
 use crate::sisu_execution::ast::summarize_workspace_symbols;
 use crate::sisu_execution::plan::PlannedMilestone;
 use crate::sisu_execution::{
-    ExecutionLlm, FileEdit, apply_edits_safely, normalize_rel_path, parse_edit_batch_response,
+    ExecutionLlm, ExecutionPhase, FileEdit, LlmRequestOptions, apply_edits_safely,
+    normalize_rel_path, parse_edit_batch_response,
 };
 use crate::sisu_search::{BuildSnippet, SisuSearchEngine};
+use crate::sisu_specs::prompts::{ModelPromptProfile, build_phase_guidance};
 use crate::sisu_specs::workspace_state::{WorkspaceSpec, WorkspaceState};
 
 /// Verified on-disk workspace state forwarded into subsequent milestones rather
@@ -118,7 +120,7 @@ impl BuildExecutor {
             &fetched_snippets,
         );
         let raw_response = llm
-            .complete(&prompt)
+            .complete_with_options(&prompt, LlmRequestOptions::for_phase(ExecutionPhase::Build))
             .await
             .with_context(|| format!("LLM failed during build of milestone '{}'", milestone.id))?;
 
@@ -168,9 +170,9 @@ fn read_existing_target_files(
     out
 }
 
-/// Compose the Build-mode prompt with verified on-disk workspace symbols,
-/// hydrated `build_fetch` snippets (including 1-hop prerequisites), and strict
-/// JSON edit output instructions.
+/// Compose the Build-mode prompt from shared `sisu_specs::prompts` guidance,
+/// verified on-disk workspace symbols, hydrated `build_fetch` snippets (including
+/// deduplicated 1-hop prerequisites), and the delimited raw file-block contract.
 pub fn build_milestone_prompt(
     workspace_spec: &WorkspaceSpec,
     milestone: &PlannedMilestone,
@@ -178,26 +180,34 @@ pub fn build_milestone_prompt(
     existing_targets: &[(String, String)],
     fetched_snippets: &[BuildSnippet],
 ) -> String {
+    let profile = ModelPromptProfile::from_workspace_spec(workspace_spec);
+    let guidance = build_phase_guidance(&profile);
+
     let mut snippet_section = String::new();
     if fetched_snippets.is_empty() {
         snippet_section.push_str("  (no shard snippets fetched)\n");
     } else {
+        let mut rendered_ids = BTreeSet::new();
         for item in fetched_snippets {
-            snippet_section.push_str(&format!(
-                "### Primary [{}] `{}` ({})\nDescription: {}\nHelper: {}\nError tags: {}\n```\n{}\n```\n",
-                item.primary.index_id,
-                item.primary.symbol,
-                item.primary.kind,
-                item.primary.description,
-                item.primary.helper,
-                item.primary.error_tags.join(", "),
-                item.primary.code
-            ));
-            for prereq in &item.prerequisites {
+            if rendered_ids.insert(item.primary.index_id.clone()) {
                 snippet_section.push_str(&format!(
-                    "#### Prerequisite [{}] `{}`\nDescription: {}\n```\n{}\n```\n",
-                    prereq.index_id, prereq.symbol, prereq.description, prereq.code
+                    "### Primary [{}] `{}` ({})\nDescription: {}\nHelper: {}\nError tags: {}\n```\n{}\n```\n",
+                    item.primary.index_id,
+                    item.primary.symbol,
+                    item.primary.kind,
+                    item.primary.description,
+                    item.primary.helper,
+                    item.primary.error_tags.join(", "),
+                    item.primary.code
                 ));
+            }
+            for prereq in &item.prerequisites {
+                if rendered_ids.insert(prereq.index_id.clone()) {
+                    snippet_section.push_str(&format!(
+                        "#### Prerequisite [{}] `{}`\nDescription: {}\n```\n{}\n```\n",
+                        prereq.index_id, prereq.symbol, prereq.description, prereq.code
+                    ));
+                }
             }
         }
     }
@@ -224,12 +234,14 @@ pub fn build_milestone_prompt(
 
     format!(
         "\
-Implement milestone `{id}`: {title}
+{guidance}
+
+Milestone `{id}`: {title}
 Goal: {goal}
 Language: {lang}
 Milestone details: {desc}
 Permitted target_files: {targets}
-Required non-stub expected_symbols: {symbols}
+Required local non-stub expected_symbols: {symbols}
 Locked paths (FORBIDDEN): {locked}
 
 Previously completed milestones (verified):
@@ -240,20 +252,12 @@ Verified on-disk workspace symbols:
 
 Current target file contents on disk:
 {targets_section}
-Hydrated shard reference snippets (Build mode — primary + 1-hop prerequisites):
+Hydrated shard reference snippets (primary + 1-hop prerequisites):
 {snippet_section}
-Rules:
-1. Implement every required symbol in `expected_symbols` with real, non-stub logic (NO `pass`, `...`, `todo!()`, `unimplemented!()`, or empty bodies).
-2. Edit ONLY paths listed in `target_files` and NEVER touch `locked_paths`.
-3. Return ONLY valid JSON matching:
-{{
-  \"edits\": [
-    {{
-      \"path\": \"relative/path.ext\",
-      \"content\": \"full updated file contents\"
-    }}
-  ]
-}}",
+Required output format (raw code, no JSON escaping):
+<<<FILE: relative/path.ext>>>
+<complete file contents>
+<<<END_FILE>>>",
         id = milestone.id,
         title = milestone.title,
         goal = workspace_spec.goal,

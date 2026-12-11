@@ -13,10 +13,14 @@ The **Build** stage executes a single validated milestone using full hydrated sh
 2. **Grounded On-Disk Workspace Forwarding (`VerifiedWorkspaceContext`)**
    - Uses Tree-sitter (`ast::summarize_workspace_symbols`) to inspect real files produced by prior milestones on disk instead of trusting unverified model self-claims.
    - Reads current contents of `milestone.target_files` directly from disk.
-3. **Permitted-Path Edit Enforcement**
-   - Parses structured JSON file edits (`{"edits": [{"path": "...", "content": "..."}]}`) from the `rig` agent.
+3. **Model-Aware Prompting, Delimited File Blocks & Permitted-Path Edit Enforcement**
+   - Composes prompt framing from shared `crate::sisu_specs::prompts` (`ModelPromptProfile`, `build_phase_guidance`), applies bounded default `max_tokens` (`2048` when unset) without forcing JSON grammar on code edits, and requests raw code inside `<<<FILE: relative/path>>> ... <<<END_FILE>>>` blocks.
+   - Runs a 3-pass parser on the returned string (zero extra LLM calls):
+     1. Primary: `<<<FILE: ...>>> ... <<<END_FILE>>>` blocks (including EOF tolerance and safe outer-fence unwrapping).
+     2. Secondary: standard markdown code fences (```` ```<lang> ````) preceded on a nearby line (or fence info header) by a clear target file path (e.g. `File: path/to/file` or `` `path/to/file` ``).
+     3. Fallback: JSON edits supporting both `{"edits": [{"path": ..., "content": ...}]}` and direct file-map objects `{"src/foo.py": "..."}`.
    - Rejects any edit that traverses outside `<project_root>`, touches `locked_paths` (`tests/`, `.sisu/`, `.git/`), or edits outside `milestone.target_files` (when `enforce_target_files` is enabled).
-   - Writes permitted edits atomically to `<project_root>` and hands off `BuildOutcome` to `checker/`.
+   - Writes permitted edits atomically to `<project_root>` and hands off `BuildOutcome` to `checker/`. Any parse/generation/path failure attaches a bounded raw response preview (byte length + head/tail ~300 chars) and persists a terminal `failed` milestone status + `last_failed_phase = "build"` in `.sisu/state.toml`.
 
 ---
 

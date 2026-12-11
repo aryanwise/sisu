@@ -10,13 +10,19 @@ use crate::sisu_execution::ast::{
 use crate::sisu_execution::checker::{CheckReport, MilestoneChecker, MilestoneGateFailure};
 use crate::sisu_execution::plan::PlannedMilestone;
 use crate::sisu_execution::{
-    ExecutionLlm, FileEdit, apply_edits_safely, compute_patch_hash, is_path_locked,
-    normalize_rel_path, parse_edit_batch_response,
+    ExecutionLlm, ExecutionPhase, FileEdit, LlmRequestOptions, apply_edits_safely,
+    compute_patch_hash, is_path_locked, normalize_rel_path, parse_edit_batch_response,
 };
 use crate::sisu_search::{BuildSnippet, RepairHit, SearchFilter, SisuSearchEngine};
 use crate::sisu_specs::language_config::LanguageConfig;
+use crate::sisu_specs::prompts::{
+    ModelPromptProfile, format_repair_error_anchors, repair_phase_guidance,
+    repair_retry_strategy_guidance,
+};
 use crate::sisu_specs::shadow_git::ShadowGit;
-use crate::sisu_specs::workspace_state::{WorkspaceSpec, WorkspaceState, save_workspace_state};
+use crate::sisu_specs::workspace_state::{
+    RepairAttemptLog, WorkspaceSpec, WorkspaceState, save_workspace_state,
+};
 
 /// Structured diagnostic extracted from compiler, type-checker, or test `stderr`/output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,7 +67,7 @@ impl Default for RepairConfig {
     }
 }
 
-/// Telemetry & trace record for a single repair retry attempt.
+/// Telemetry & detailed diagnostic trace record for a single repair retry attempt.
 #[derive(Debug, Clone)]
 pub struct RepairAttemptRecord {
     pub attempt: u32,
@@ -72,10 +78,32 @@ pub struct RepairAttemptRecord {
     pub repair_hits_count: usize,
     pub related_prereqs_count: usize,
     pub repair_log_ids: Vec<i64>,
+    pub parse_ok: bool,
+    pub parse_error: Option<String>,
+    pub path_check_ok: bool,
     pub patch_hash: Option<String>,
     pub skipped_duplicate: bool,
     pub syntax_precheck_failed: bool,
+    pub verifier_exit_codes: Vec<i32>,
+    pub gate_failure_reasons: Vec<String>,
     pub checker_passed: bool,
+}
+
+impl RepairAttemptRecord {
+    fn to_state_log(&self) -> RepairAttemptLog {
+        RepairAttemptLog {
+            attempt: self.attempt,
+            escalation_level: self.escalation_level.to_string(),
+            parse_ok: self.parse_ok,
+            parse_error: self.parse_error.clone(),
+            syntax_precheck_failed: self.syntax_precheck_failed,
+            skipped_duplicate: self.skipped_duplicate,
+            verifier_exit_codes: self.verifier_exit_codes.clone(),
+            gate_failures: self.gate_failure_reasons.clone(),
+            patch_hash: self.patch_hash.clone(),
+            checker_passed: self.checker_passed,
+        }
+    }
 }
 
 /// Complete outcome of running [`RepairLoop::run`].
@@ -116,10 +144,12 @@ impl RepairLoop {
         state: &mut WorkspaceState,
     ) -> Result<RepairOutcome> {
         let mut attempts = Vec::new();
-        let mut current_stderr = initial_failure.combined_stderr.clone();
-        let mut current_stdout = initial_failure.combined_stdout.clone();
-        let mut current_failures = initial_failure.failures.clone();
+        let mut last_verifier_stderr = initial_failure.combined_stderr.clone();
+        let mut last_verifier_stdout = initial_failure.combined_stdout.clone();
+        let mut last_verifier_failures = initial_failure.failures.clone();
+        let mut transient_feedback: Option<String> = None;
         let mut last_patch_hash: Option<String> = None;
+        let mut prev_error_signature: Option<String> = None;
 
         for attempt in 1..=self.config.max_retries {
             let level = EscalationLevel::for_attempt(attempt);
@@ -130,14 +160,23 @@ impl RepairLoop {
             let parsed_errors = parse_diagnostics_in_workspace(
                 Some(project_dir),
                 &workspace_spec.locked_paths,
-                &current_stderr,
-                &current_stdout,
-                &current_failures,
+                &last_verifier_stderr,
+                &last_verifier_stdout,
+                &last_verifier_failures,
                 default_file,
             );
+            let current_error_sig =
+                compute_error_signature(&parsed_errors, &last_verifier_failures);
+            let repeated_same_error = attempt > 1
+                && prev_error_signature.as_deref() == Some(current_error_sig.as_str());
+            prev_error_signature = Some(current_error_sig);
             let primary_err = parsed_errors.first();
 
-            // 2. Progressive AST scope escalation on the failing file & line.
+            // 2. Always load FULL current on-disk target files so whole-file replacements
+            // never lose declarations outside the suspect AST focus region.
+            let full_targets = read_full_target_files(project_dir, &milestone.target_files);
+
+            // 3. Progressive AST scope escalation highlights the suspect region & expands symbols.
             let focus_file = primary_err.and_then(|e| e.file.as_deref()).or(default_file);
             let focus_line = primary_err.and_then(|e| e.line).unwrap_or(1);
 
@@ -153,7 +192,7 @@ impl RepairLoop {
                 ))
             });
 
-            // 3. Build progressively widened Repair query + call `sisu_search::repair_lookup`.
+            // 4. Build clean progressively widened Repair query (stripping internal engine enums).
             let repair_query = build_repair_query(&parsed_errors, ast_slice.as_ref(), level);
             let repair_res =
                 search.repair_lookup(&repair_query, search_filter, self.config.repair_top_k)?;
@@ -178,26 +217,42 @@ impl RepairLoop {
                 }
             }
 
-            // 4. Prompt LLM with escalated AST context, structured error, and repair hits.
-            let prompt = build_repair_prompt(
+            let prompt_stderr = match transient_feedback.as_deref() {
+                Some(note) if !last_verifier_stderr.trim().is_empty() => {
+                    format!("{note}\n\nPrevious verifier diagnostics:\n{last_verifier_stderr}")
+                }
+                Some(note) => note.to_owned(),
+                None => last_verifier_stderr.clone(),
+            };
+
+            // 5. Prompt LLM with shared prompts guidance, anti-repeat/strategy-shift context,
+            //    original goal, FULL target files, highlighted AST focus region, structured
+            //    error, and repair shard hits.
+            let prompt = build_repair_prompt_with_history(
                 workspace_spec,
                 milestone,
                 attempt,
                 self.config.max_retries,
                 level,
                 &parsed_errors,
-                &current_stderr,
+                &prompt_stderr,
+                &full_targets,
                 ast_slice.as_ref(),
                 &repair_res.hits,
                 &expanded_prereqs,
                 &state.failed_hashes,
+                &attempts,
+                repeated_same_error,
             );
-            let raw_response = llm.complete(&prompt).await.with_context(|| {
-                format!(
-                    "LLM failed during repair attempt {attempt} for milestone '{}'",
-                    milestone.id
-                )
-            })?;
+            let raw_response = llm
+                .complete_with_options(&prompt, LlmRequestOptions::for_phase(ExecutionPhase::Repair))
+                .await
+                .with_context(|| {
+                    format!(
+                        "LLM failed during repair attempt {attempt} for milestone '{}'",
+                        milestone.id
+                    )
+                })?;
 
             let edits = match parse_edit_batch_response(&raw_response) {
                 Ok(edits) if !edits.is_empty() => edits,
@@ -205,7 +260,8 @@ impl RepairLoop {
                     for &id in &repair_log_ids {
                         let _ = search.record_checker_outcome(id, false);
                     }
-                    attempts.push(RepairAttemptRecord {
+                    let parse_err = "repair LLM returned zero edits".to_owned();
+                    let rec = RepairAttemptRecord {
                         attempt,
                         escalation_level: level,
                         parsed_errors,
@@ -214,19 +270,28 @@ impl RepairLoop {
                         repair_hits_count: repair_res.hits.len(),
                         related_prereqs_count: expanded_prereqs.len(),
                         repair_log_ids,
+                        parse_ok: false,
+                        parse_error: Some(parse_err.clone()),
+                        path_check_ok: false,
                         patch_hash: None,
                         skipped_duplicate: false,
                         syntax_precheck_failed: false,
+                        verifier_exit_codes: Vec::new(),
+                        gate_failure_reasons: vec![parse_err.clone()],
                         checker_passed: false,
-                    });
-                    current_stderr = "repair LLM returned zero edits".to_owned();
+                    };
+                    state.record_repair_diagnostic(&milestone.id, rec.to_state_log());
+                    let _ = save_workspace_state(project_dir, state);
+                    attempts.push(rec);
+                    transient_feedback = Some(parse_err);
                     continue;
                 }
                 Err(err) => {
                     for &id in &repair_log_ids {
                         let _ = search.record_checker_outcome(id, false);
                     }
-                    attempts.push(RepairAttemptRecord {
+                    let parse_err = format!("failed to parse repair edits: {err}");
+                    let rec = RepairAttemptRecord {
                         attempt,
                         escalation_level: level,
                         parsed_errors,
@@ -235,24 +300,35 @@ impl RepairLoop {
                         repair_hits_count: repair_res.hits.len(),
                         related_prereqs_count: expanded_prereqs.len(),
                         repair_log_ids,
+                        parse_ok: false,
+                        parse_error: Some(parse_err.clone()),
+                        path_check_ok: false,
                         patch_hash: None,
                         skipped_duplicate: false,
                         syntax_precheck_failed: false,
+                        verifier_exit_codes: Vec::new(),
+                        gate_failure_reasons: vec![parse_err.clone()],
                         checker_passed: false,
-                    });
-                    current_stderr = format!("invalid repair JSON response: {err}");
+                    };
+                    state.record_repair_diagnostic(&milestone.id, rec.to_state_log());
+                    let _ = save_workspace_state(project_dir, state);
+                    attempts.push(rec);
+                    transient_feedback = Some(parse_err);
                     continue;
                 }
             };
 
-            // 5. Deduplicate against `WorkspaceState::failed_hashes`.
+            // 6. Deduplicate against `WorkspaceState::failed_hashes`.
             let patch_hash = compute_patch_hash(&edits);
             last_patch_hash = Some(patch_hash.clone());
             if state.failed_hashes.iter().any(|h| h == &patch_hash) {
                 for &id in &repair_log_ids {
                     let _ = search.record_checker_outcome(id, false);
                 }
-                attempts.push(RepairAttemptRecord {
+                let reason = format!(
+                    "Duplicate patch hash {patch_hash} was already tried and failed; generate a distinct fix."
+                );
+                let rec = RepairAttemptRecord {
                     attempt,
                     escalation_level: level,
                     parsed_errors,
@@ -261,34 +337,32 @@ impl RepairLoop {
                     repair_hits_count: repair_res.hits.len(),
                     related_prereqs_count: expanded_prereqs.len(),
                     repair_log_ids,
-                    patch_hash: Some(patch_hash.clone()),
+                    parse_ok: true,
+                    parse_error: None,
+                    path_check_ok: true,
+                    patch_hash: Some(patch_hash),
                     skipped_duplicate: true,
                     syntax_precheck_failed: false,
+                    verifier_exit_codes: Vec::new(),
+                    gate_failure_reasons: vec![reason.clone()],
                     checker_passed: false,
-                });
-                current_stderr = format!(
-                    "Duplicate patch hash {patch_hash} was already tried and failed; generate a distinct fix.\n{current_stderr}"
-                );
+                };
+                state.record_repair_diagnostic(&milestone.id, rec.to_state_log());
+                let _ = save_workspace_state(project_dir, state);
+                attempts.push(rec);
+                transient_feedback = Some(reason);
                 continue;
             }
 
-            // 6. Tree-sitter syntax pre-check BEFORE writing or running full `verify_cmds`.
+            // 7. Tree-sitter syntax pre-check BEFORE writing or running full `verify_cmds`.
             let syntax_failures = precheck_edits_syntax(&edits);
             if !syntax_failures.is_empty() {
                 state.record_failed_hash(patch_hash.clone());
-                let _ = save_workspace_state(project_dir, state);
                 for &id in &repair_log_ids {
                     let _ = search.record_checker_outcome(id, false);
                 }
-                current_stderr = syntax_failures
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                current_stdout.clear();
-                current_failures = syntax_failures;
-
-                attempts.push(RepairAttemptRecord {
+                let reasons: Vec<String> = syntax_failures.iter().map(ToString::to_string).collect();
+                let rec = RepairAttemptRecord {
                     attempt,
                     escalation_level: level,
                     parsed_errors,
@@ -297,15 +371,24 @@ impl RepairLoop {
                     repair_hits_count: repair_res.hits.len(),
                     related_prereqs_count: expanded_prereqs.len(),
                     repair_log_ids,
+                    parse_ok: true,
+                    parse_error: None,
+                    path_check_ok: true,
                     patch_hash: Some(patch_hash),
                     skipped_duplicate: false,
                     syntax_precheck_failed: true,
+                    verifier_exit_codes: Vec::new(),
+                    gate_failure_reasons: reasons.clone(),
                     checker_passed: false,
-                });
+                };
+                state.record_repair_diagnostic(&milestone.id, rec.to_state_log());
+                let _ = save_workspace_state(project_dir, state);
+                attempts.push(rec);
+                transient_feedback = Some(reasons.join("\n"));
                 continue;
             }
 
-            // 7. Apply permitted edits & run full MilestoneChecker verification.
+            // 8. Apply permitted edits & run full MilestoneChecker verification.
             let allowed_targets = if self.config.enforce_target_files {
                 Some(milestone.target_files.as_slice())
             } else {
@@ -318,12 +401,11 @@ impl RepairLoop {
                 allowed_targets,
             ) {
                 state.record_failed_hash(patch_hash.clone());
-                let _ = save_workspace_state(project_dir, state);
                 for &id in &repair_log_ids {
                     let _ = search.record_checker_outcome(id, false);
                 }
-                current_stderr = format!("edit path policy violation: {err}");
-                attempts.push(RepairAttemptRecord {
+                let reason = format!("edit path policy violation: {err}");
+                let rec = RepairAttemptRecord {
                     attempt,
                     escalation_level: level,
                     parsed_errors,
@@ -332,11 +414,20 @@ impl RepairLoop {
                     repair_hits_count: repair_res.hits.len(),
                     related_prereqs_count: expanded_prereqs.len(),
                     repair_log_ids,
+                    parse_ok: true,
+                    parse_error: None,
+                    path_check_ok: false,
                     patch_hash: Some(patch_hash),
                     skipped_duplicate: false,
                     syntax_precheck_failed: false,
+                    verifier_exit_codes: Vec::new(),
+                    gate_failure_reasons: vec![reason.clone()],
                     checker_passed: false,
-                });
+                };
+                state.record_repair_diagnostic(&milestone.id, rec.to_state_log());
+                let _ = save_workspace_state(project_dir, state);
+                attempts.push(rec);
+                transient_feedback = Some(reason);
                 continue;
             }
 
@@ -354,7 +445,11 @@ impl RepairLoop {
             )?;
 
             let passed = check.passed;
-            attempts.push(RepairAttemptRecord {
+            let verifier_exit_codes: Vec<i32> =
+                check.command_results.iter().map(|c| c.exit_code).collect();
+            let gate_failure_reasons: Vec<String> =
+                check.failures.iter().map(ToString::to_string).collect();
+            let rec = RepairAttemptRecord {
                 attempt,
                 escalation_level: level,
                 parsed_errors,
@@ -363,11 +458,19 @@ impl RepairLoop {
                 repair_hits_count: repair_res.hits.len(),
                 related_prereqs_count: expanded_prereqs.len(),
                 repair_log_ids,
+                parse_ok: true,
+                parse_error: None,
+                path_check_ok: true,
                 patch_hash: Some(patch_hash.clone()),
                 skipped_duplicate: false,
                 syntax_precheck_failed: false,
+                verifier_exit_codes,
+                gate_failure_reasons,
                 checker_passed: passed,
-            });
+            };
+            state.record_repair_diagnostic(&milestone.id, rec.to_state_log());
+            save_workspace_state(project_dir, state)?;
+            attempts.push(rec);
 
             if passed {
                 return Ok(RepairOutcome {
@@ -378,17 +481,41 @@ impl RepairLoop {
                 });
             }
 
-            // Record failed patch hash and update error state for the next escalated attempt.
+            // Record failed patch hash and update real verifier state for the next escalated attempt.
             state.record_failed_hash(patch_hash);
             save_workspace_state(project_dir, state)?;
-            current_stderr = check.combined_stderr;
-            current_stdout = check.combined_stdout;
-            current_failures = check.failures;
+            last_verifier_stderr = check.combined_stderr;
+            last_verifier_stdout = check.combined_stdout;
+            last_verifier_failures = check.failures;
+            transient_feedback = None;
         }
 
-        // 8. Retries exhausted -> clean rollback via `.sisu/shadow.git`.
+        // 9. Retries exhausted -> clean rollback via `.sisu/shadow.git` and persist terminal state.
         let rolled_head = shadow_git.rollback(checkpoint_commit)?;
-        state.fail_milestone(&milestone.id, last_patch_hash, true)?;
+        let last_attempt = attempts.last();
+        let last_summary = last_attempt
+            .and_then(|a| a.gate_failure_reasons.first().cloned())
+            .unwrap_or_else(|| "repair retries exhausted".to_owned());
+        let detailed_summary = if last_attempt.is_some_and(|a| a.skipped_duplicate) {
+            match last_verifier_failures.first() {
+                Some(verifier_fail) => {
+                    format!("{last_summary} (last verifier failure: {verifier_fail})")
+                }
+                None => last_summary,
+            }
+        } else {
+            last_summary
+        };
+        state.record_phase_failure(
+            Some(&milestone.id),
+            ExecutionPhase::Repair.as_str(),
+            format!(
+                "rolled back to {rolled_head} after {} attempts: {detailed_summary}",
+                attempts.len()
+            ),
+            last_patch_hash,
+            true,
+        );
         save_workspace_state(project_dir, state)?;
 
         Ok(RepairOutcome {
@@ -398,6 +525,18 @@ impl RepairLoop {
             rolled_back_to: Some(rolled_head),
         })
     }
+}
+
+fn read_full_target_files(project_dir: &Path, target_files: &[String]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for rel in target_files {
+        if let Ok(norm) = normalize_rel_path(rel) {
+            if let Ok(content) = std::fs::read_to_string(project_dir.join(&norm)) {
+                out.push((norm, content));
+            }
+        }
+    }
+    out
 }
 
 fn precheck_edits_syntax(edits: &[FileEdit]) -> Vec<MilestoneGateFailure> {
@@ -1315,9 +1454,40 @@ fn extract_all_quoted_symbols(message: &str) -> Vec<String> {
     out
 }
 
+const INTERNAL_CHECKER_ERROR_TYPES: &[&str] = &[
+    "StubOrMissingSymbol",
+    "VerificationError",
+    "EmptyDiff",
+    "MissingTargetFile",
+];
+
+fn is_internal_checker_error_type(err_type: &str) -> bool {
+    INTERNAL_CHECKER_ERROR_TYPES
+        .iter()
+        .any(|internal| internal.eq_ignore_ascii_case(err_type.trim()))
+}
+
+fn sanitize_repair_message_for_query(raw: &str) -> String {
+    let mut cleaned = raw.to_owned();
+    for phrase in [
+        "symbol declaration not found in target_files",
+        "failed AST verification in",
+        "no workspace changes detected in shadow.git",
+        "StubOrMissingSymbol",
+        "VerificationError",
+        "MissingTargetFile",
+        "EmptyDiff",
+    ] {
+        cleaned = cleaned.replace(phrase, " ");
+    }
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Build the search query passed to `sisu_search::repair_lookup`, preserving
-/// exception names, specific diagnostic codes/phrases (`detail_tokens`), target
-/// symbols, and progressively escalated AST symbols.
+/// real compiler/runtime exception names, specific diagnostic codes/phrases
+/// (`detail_tokens`), target symbols, and progressively escalated AST symbols
+/// while stripping internal checker enum names so they never false-match domain
+/// keywords in `sisu_search`.
 pub fn build_repair_query(
     errors: &[StructuredError],
     ast_slice: Option<&RepairAstSlice>,
@@ -1327,7 +1497,7 @@ pub fn build_repair_query(
     let mut seen: HashSet<String> = HashSet::new();
     let mut push_part = |s: &str| {
         let trimmed = s.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || is_internal_checker_error_type(trimmed) {
             return;
         }
         if seen.insert(trimmed.to_ascii_lowercase()) {
@@ -1336,7 +1506,10 @@ pub fn build_repair_query(
     };
 
     for err in errors.iter().take(2) {
-        push_part(&err.error_type);
+        let is_internal = is_internal_checker_error_type(&err.error_type);
+        if !is_internal {
+            push_part(&err.error_type);
+        }
         if let Some(code) = &err.code {
             push_part(code);
         }
@@ -1344,9 +1517,15 @@ pub fn build_repair_query(
             push_part(sym);
         }
         for tok in &err.detail_tokens {
-            push_part(tok);
+            let clean_tok = sanitize_repair_message_for_query(tok);
+            if !clean_tok.is_empty() {
+                push_part(&clean_tok);
+            }
         }
-        push_part(&err.message);
+        let clean_msg = sanitize_repair_message_for_query(&err.message);
+        if !clean_msg.is_empty() && !is_internal {
+            push_part(&clean_msg);
+        }
     }
 
     if let Some(slice) = ast_slice {
@@ -1364,8 +1543,87 @@ pub fn build_repair_query(
     parts.join(" ")
 }
 
+/// Compute a normalized, language-agnostic signature for the current failure so
+/// consecutive attempts hitting the same error trigger strategy-shift guidance.
+fn compute_error_signature(
+    errors: &[StructuredError],
+    failures: &[MilestoneGateFailure],
+) -> String {
+    if let Some(err) = errors.first() {
+        let first_line = err
+            .message
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let capped: String = first_line.chars().take(120).collect();
+        return format!(
+            "{}|{}|{}|{}",
+            err.error_type.to_ascii_lowercase(),
+            err.code.as_deref().unwrap_or("").to_ascii_lowercase(),
+            err.symbol.as_deref().unwrap_or("").to_ascii_lowercase(),
+            capped
+        );
+    }
+    failures
+        .first()
+        .map(|f| {
+            f.to_string()
+                .to_ascii_lowercase()
+                .chars()
+                .take(160)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Format concise 1-line summaries of prior failed repair attempts (status tag,
+/// short patch hash, and exact gate/parse error) for anti-repeat prompt context.
+fn format_prior_attempt_failures(prior_attempts: &[RepairAttemptRecord]) -> Vec<String> {
+    prior_attempts
+        .iter()
+        .map(|rec| {
+            let kind = if rec.skipped_duplicate {
+                "DUPLICATE"
+            } else if !rec.parse_ok {
+                "PARSE"
+            } else if rec.syntax_precheck_failed {
+                "SYNTAX"
+            } else if !rec.path_check_ok {
+                "PATH"
+            } else {
+                "CHECKER"
+            };
+            let hash_tag = rec
+                .patch_hash
+                .as_deref()
+                .map(|h| format!(" hash {}", &h[..h.len().min(12)]))
+                .unwrap_or_default();
+            let raw_reason = if let Some(ref pe) = rec.parse_error {
+                pe.clone()
+            } else if !rec.gate_failure_reasons.is_empty() {
+                rec.gate_failure_reasons.join("; ")
+            } else {
+                "verification failed".to_owned()
+            };
+            let capped_reason: String = if raw_reason.chars().count() > 240 {
+                let mut s: String = raw_reason.chars().take(240).collect();
+                s.push_str("...");
+                s
+            } else {
+                raw_reason
+            };
+            format!(
+                "Attempt {} [{kind}{hash_tag}]: {capped_reason}",
+                rec.attempt
+            )
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
-fn build_repair_prompt(
+pub fn build_repair_prompt(
     workspace_spec: &WorkspaceSpec,
     milestone: &PlannedMilestone,
     attempt: u32,
@@ -1373,17 +1631,423 @@ fn build_repair_prompt(
     level: EscalationLevel,
     errors: &[StructuredError],
     stderr: &str,
+    full_targets: &[(String, String)],
     ast_slice: Option<&RepairAstSlice>,
     repair_hits: &[RepairHit],
     expanded_prereqs: &[BuildSnippet],
     failed_hashes: &[String],
 ) -> String {
+    build_repair_prompt_with_history(
+        workspace_spec,
+        milestone,
+        attempt,
+        max_retries,
+        level,
+        errors,
+        stderr,
+        full_targets,
+        ast_slice,
+        repair_hits,
+        expanded_prereqs,
+        failed_hashes,
+        &[],
+        false,
+    )
+}
+
+/// Concrete, language-agnostic diagnostic anchor extracted from structured errors
+/// and raw verifier `stderr` so Repair prompts highlight the exact fix target
+/// (error type/code, file/line, message, and referenced symbols/identifiers).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorAnchor {
+    pub error_type: String,
+    pub code: Option<String>,
+    pub file: Option<String>,
+    pub line: Option<usize>,
+    pub message: String,
+    pub referenced_symbols: Vec<String>,
+}
+
+fn is_anchor_stopword(ident: &str) -> bool {
+    let lower = ident.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "a" | "an"
+            | "and"
+            | "as"
+            | "assert"
+            | "at"
+            | "attribute"
+            | "bool"
+            | "by"
+            | "callable"
+            | "class"
+            | "cls"
+            | "def"
+            | "dict"
+            | "did"
+            | "does"
+            | "else"
+            | "error"
+            | "except"
+            | "exist"
+            | "expected"
+            | "false"
+            | "file"
+            | "float"
+            | "fn"
+            | "for"
+            | "found"
+            | "from"
+            | "function"
+            | "got"
+            | "has"
+            | "if"
+            | "import"
+            | "in"
+            | "int"
+            | "is"
+            | "let"
+            | "line"
+            | "list"
+            | "method"
+            | "module"
+            | "mut"
+            | "name"
+            | "no"
+            | "none"
+            | "not"
+            | "null"
+            | "object"
+            | "of"
+            | "on"
+            | "or"
+            | "pass"
+            | "property"
+            | "pub"
+            | "raise"
+            | "return"
+            | "self"
+            | "set"
+            | "src"
+            | "str"
+            | "string"
+            | "struct"
+            | "tests"
+            | "the"
+            | "to"
+            | "true"
+            | "try"
+            | "tuple"
+            | "type"
+            | "undefined"
+            | "value"
+            | "var"
+            | "was"
+            | "with"
+    )
+}
+
+fn push_anchor_symbol(raw: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    if out.len() >= 10 {
+        return;
+    }
+    let cleaned = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '\'' | '"' | '`' | '(' | ')' | '[' | ']' | ',' | ':' | ';'));
+    if cleaned.len() < 2 || cleaned.len() > 64 {
+        return;
+    }
+    if is_internal_checker_error_type(cleaned) || is_anchor_stopword(cleaned) {
+        return;
+    }
+    let first = cleaned.chars().next().unwrap_or('0');
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return;
+    }
+    if !cleaned
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return;
+    }
+    if seen.insert(cleaned.to_ascii_lowercase()) {
+        out.push(cleaned.to_owned());
+    }
+}
+
+/// Extract quoted/backticked identifiers, dotted member accesses (`obj.member`),
+/// and call targets (`ident(`) generically from a diagnostic or failing source line.
+fn collect_diagnostic_identifiers(
+    text: &str,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    // 1. Quoted or backticked single tokens: `'foo'`, `"foo"`, `` `foo` ``.
+    for quote in ['`', '\'', '"'] {
+        let mut scan = text;
+        while let Some(open) = scan.find(quote) {
+            let rest = &scan[open + 1..];
+            let Some(close) = rest.find(quote) else {
+                break;
+            };
+            let span = rest[..close].trim();
+            if !span.is_empty() && !span.contains(char::is_whitespace) && !span.contains('/') {
+                push_anchor_symbol(span, out, seen);
+            }
+            scan = &rest[close + 1..];
+        }
+    }
+
+    // 2. Dotted member expressions (`expr.member`) and call targets (`ident(`).
+    let bytes = text.as_bytes();
+    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'.' && i + 1 < bytes.len() && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && is_ident_byte(bytes[end]) {
+                end += 1;
+            }
+            let member = &text[start..end];
+            // Also grab immediate left-hand identifier if present (e.g. `OrderPatch.model_dump`).
+            if i > 0 && is_ident_byte(bytes[i - 1]) {
+                let mut lstart = i;
+                while lstart > 0 && is_ident_byte(bytes[lstart - 1]) {
+                    lstart -= 1;
+                }
+                let lhs = &text[lstart..i];
+                // Skip file extensions like `.py` / `.rs` / `.ts` when lhs is a filename stem.
+                let looks_like_file_ext = matches!(
+                    member,
+                    "py" | "rs" | "ts" | "tsx" | "js" | "jsx" | "json" | "toml" | "md"
+                );
+                if !looks_like_file_ext {
+                    push_anchor_symbol(lhs, out, seen);
+                    push_anchor_symbol(member, out, seen);
+                }
+            } else {
+                push_anchor_symbol(member, out, seen);
+            }
+            i = end;
+            continue;
+        }
+
+        if bytes[i] == b'(' && i > 0 && is_ident_byte(bytes[i - 1]) {
+            let mut lstart = i;
+            while lstart > 0 && is_ident_byte(bytes[lstart - 1]) {
+                lstart -= 1;
+            }
+            let callee = &text[lstart..i];
+            push_anchor_symbol(callee, out, seen);
+        }
+
+        i += 1;
+    }
+}
+
+/// Extract high-signal failing source/assertion lines from raw `stderr` generically
+/// (Python traceback source lines, `assert ...`, pytest `E   ...`, Rust `|` source lines).
+fn extract_failing_context_lines_from_stderr(stderr: &str) -> Vec<&str> {
+    let lines: Vec<&str> = stderr.lines().collect();
+    let mut out = Vec::new();
+
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Source line immediately following a Python traceback frame (`File "...", line N, in ...`).
+        if idx > 0 && lines[idx - 1].trim().starts_with("File \"") && !trimmed.starts_with("File \"")
+        {
+            out.push(trimmed);
+            continue;
+        }
+        if trimmed.starts_with("assert ")
+            || trimmed.starts_with("E   ")
+            || trimmed.starts_with("AssertionError")
+        {
+            out.push(trimmed);
+            continue;
+        }
+        // Rust compiler highlighted code line (`14 |     foo.bar()`).
+        if let Some((num_part, code_part)) = trimmed.split_once('|') {
+            let num_trim = num_part.trim();
+            if !num_trim.is_empty()
+                && num_trim.chars().all(|c| c.is_ascii_digit())
+                && !code_part.trim().is_empty()
+            {
+                out.push(code_part.trim());
+            }
+        }
+    }
+
+    out
+}
+
+/// Extract concrete, language-agnostic [`ErrorAnchor`]s from structured errors
+/// and raw `stderr` so Repair prompts clearly pinpoint the exact failure target.
+pub fn extract_error_anchors(errors: &[StructuredError], stderr: &str) -> Vec<ErrorAnchor> {
+    let mut anchors = Vec::new();
+    let context_lines = extract_failing_context_lines_from_stderr(stderr);
+
+    for (idx, err) in errors.iter().take(3).enumerate() {
+        let mut syms = Vec::new();
+        let mut seen = HashSet::new();
+
+        if let Some(sym) = err.symbol.as_deref() {
+            push_anchor_symbol(sym, &mut syms, &mut seen);
+        }
+        for tok in &err.detail_tokens {
+            let cleaned = sanitize_repair_message_for_query(tok);
+            if !cleaned.is_empty() && !cleaned.contains(char::is_whitespace) {
+                push_anchor_symbol(&cleaned, &mut syms, &mut seen);
+            } else if !cleaned.is_empty() {
+                collect_diagnostic_identifiers(&cleaned, &mut syms, &mut seen);
+            }
+        }
+
+        let clean_msg = sanitize_repair_message_for_query(&err.message);
+        collect_diagnostic_identifiers(&clean_msg, &mut syms, &mut seen);
+
+        if idx == 0 {
+            for ctx_line in &context_lines {
+                collect_diagnostic_identifiers(ctx_line, &mut syms, &mut seen);
+            }
+        }
+
+        let msg_summary = if !clean_msg.is_empty() {
+            clean_msg
+        } else {
+            err.message.trim().to_owned()
+        };
+        let capped_msg: String = if msg_summary.chars().count() > 220 {
+            let mut s: String = msg_summary.chars().take(220).collect();
+            s.push_str("...");
+            s
+        } else {
+            msg_summary
+        };
+
+        anchors.push(ErrorAnchor {
+            error_type: err.error_type.clone(),
+            code: err.code.clone(),
+            file: err.file.clone(),
+            line: err.line,
+            message: capped_msg,
+            referenced_symbols: syms,
+        });
+    }
+
+    if anchors.is_empty() && !stderr.trim().is_empty() {
+        let fallback_line = stderr
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .to_owned();
+        let mut syms = Vec::new();
+        let mut seen = HashSet::new();
+        collect_diagnostic_identifiers(&fallback_line, &mut syms, &mut seen);
+        for ctx_line in &context_lines {
+            collect_diagnostic_identifiers(ctx_line, &mut syms, &mut seen);
+        }
+        let capped: String = fallback_line.chars().take(220).collect();
+        anchors.push(ErrorAnchor {
+            error_type: "DiagnosticFailure".to_owned(),
+            code: None,
+            file: None,
+            line: None,
+            message: capped,
+            referenced_symbols: syms,
+        });
+    }
+
+    anchors
+}
+
+fn format_error_anchor_lines(anchors: &[ErrorAnchor]) -> Vec<String> {
+    anchors
+        .iter()
+        .map(|a| {
+            let code_part = a
+                .code
+                .as_deref()
+                .map(|c| format!("[{c}]"))
+                .unwrap_or_default();
+            let loc_part = match (&a.file, a.line) {
+                (Some(f), Some(l)) => format!(" @ {f}:{l}"),
+                (Some(f), None) => format!(" @ {f}"),
+                _ => String::new(),
+            };
+            let syms_part = if a.referenced_symbols.is_empty() {
+                String::new()
+            } else {
+                format!(" | symbols: {}", a.referenced_symbols.join(", "))
+            };
+            format!("- {}{code_part}{loc_part}: {}{syms_part}", a.error_type, a.message)
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_repair_prompt_with_history(
+    workspace_spec: &WorkspaceSpec,
+    milestone: &PlannedMilestone,
+    attempt: u32,
+    max_retries: u32,
+    level: EscalationLevel,
+    errors: &[StructuredError],
+    stderr: &str,
+    full_targets: &[(String, String)],
+    ast_slice: Option<&RepairAstSlice>,
+    repair_hits: &[RepairHit],
+    expanded_prereqs: &[BuildSnippet],
+    failed_hashes: &[String],
+    prior_attempts: &[RepairAttemptRecord],
+    repeated_same_error: bool,
+) -> String {
+    let profile = ModelPromptProfile::from_workspace_spec(workspace_spec);
+    let guidance = repair_phase_guidance(&profile, attempt, max_retries);
+    let repeated_duplicate = prior_attempts.last().is_some_and(|a| a.skipped_duplicate);
+    let prior_failures = format_prior_attempt_failures(prior_attempts);
+    let retry_strategy = repair_retry_strategy_guidance(
+        &profile,
+        repeated_duplicate,
+        repeated_same_error,
+        failed_hashes,
+        &prior_failures,
+    );
+    let retry_strategy_section = if retry_strategy.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{retry_strategy}")
+    };
+    let error_anchors = extract_error_anchors(errors, stderr);
+    let anchor_lines = format_error_anchor_lines(&error_anchors);
+    let error_anchors_block = format_repair_error_anchors(&anchor_lines);
+    let error_anchors_section = if error_anchors_block.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{error_anchors_block}")
+    };
     let err_json = serde_json::to_string_pretty(errors).unwrap_or_else(|_| "[]".to_owned());
+
+    let mut full_files_section = String::new();
+    if full_targets.is_empty() {
+        full_files_section.push_str("  (target files do not exist on disk yet — create them)\n");
+    } else {
+        for (path, content) in full_targets {
+            full_files_section.push_str(&format!("--- {path} ---\n{content}\n"));
+        }
+    }
 
     let slice_section = match ast_slice {
         Some(slice) => {
             let mut s = format!(
-                "Scope escalation: {level} (lines {}-{}, AST: {})\n",
+                "Highlighted AST focus region ({level}, lines {}-{}, AST: {}):\n",
                 slice.start_line, slice.end_line, slice.used_ast
             );
             if let Some(sig) = &slice.scope_signature {
@@ -1407,10 +2071,10 @@ fn build_repair_prompt(
                     slice.container_members.join("\n  ")
                 ));
             }
-            s.push_str(&format!("Code slice:\n```\n{}\n```\n", slice.code_slice));
+            s.push_str(&format!("Focus snippet:\n```\n{}\n```\n", slice.code_slice));
             s
         }
-        None => "(no local code slice available)\n".to_owned(),
+        None => "(no local AST focus slice available)\n".to_owned(),
     };
 
     let mut knowledge = String::new();
@@ -1441,33 +2105,36 @@ fn build_repair_prompt(
 
     format!(
         "\
-Repair attempt {attempt}/{max_retries} for milestone `{id}` ({title}).
+{guidance}{retry_strategy_section}{error_anchors_section}
+
+Original goal: {goal}
+Milestone `{id}`: {title}
+Milestone details: {desc}
 Language: {lang}
 Permitted target_files: {targets}
-Required non-stub expected_symbols: {symbols}
+Required local non-stub expected_symbols: {symbols}
 Locked paths (FORBIDDEN): {locked}
-Previously failed patch hashes count: {failed_count} (do NOT repeat an identical broken patch).
+Previously failed patch hashes count: {failed_count}
 
 Structured diagnostics:
 {err_json}
 
-Raw verification stderr:
+Verification stderr:
 {stderr}
 
+Full current target file contents on disk (preserve existing declarations and return complete files):
+{full_files_section}
 {slice_section}
 Shard repair knowledge (error_tags + symbol + gotcha-boosted):
 {knowledge}
-Return ONLY valid JSON matching:
-{{
-  \"edits\": [
-    {{
-      \"path\": \"relative/path.ext\",
-      \"content\": \"complete fixed file contents\"
-    }}
-  ]
-}}",
+Required output format (raw code, no JSON escaping):
+<<<FILE: relative/path.ext>>>
+<complete fixed file contents>
+<<<END_FILE>>>",
+        goal = workspace_spec.goal,
         id = milestone.id,
         title = milestone.title,
+        desc = milestone.description,
         lang = workspace_spec.language,
         targets = milestone.target_files.join(", "),
         symbols = milestone.expected_symbols.join(", "),
@@ -1644,5 +2311,330 @@ For further information visit https://errors.example.dev/2.14/u/validate-by-alia
         assert_eq!(node_errs[0].line, Some(42));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repair_prompt_includes_full_file_and_goal_and_strips_internal_checker_tokens() {
+        let full_source = concat!(
+            "from demo_lib import BaseRecord, ConfigDict, Field\n",
+            "\n",
+            "\n",
+            "class Customer(BaseRecord):\n",
+            "    model_config = ConfigDict(validate_by_name=True, validate_by_alias=True)\n",
+            "    customer_id: int = Field(alias=\"customerId\")\n",
+            "\n",
+            "\n",
+            "def format_customer_tag(c: Customer) -> str:\n",
+            "    return f\"cust-{c.customer_id}\"\n",
+        );
+
+        let ws = WorkspaceSpec {
+            goal: "Fix Customer alias validation in src/customer.py while keeping format_customer_tag intact."
+                .to_owned(),
+            language: crate::sisu_specs::Language::Python,
+            framework: Some("demo_lib".to_owned()),
+            framework_version: Some("1.0".to_owned()),
+            shard_id: Some("python_demo_lib_1_0".to_owned()),
+            active_shard_ids: vec!["python_demo_lib_1_0".to_owned()],
+            mode: crate::sisu_specs::ExecutionMode::Build,
+            model_source: "local:ollama".to_owned(),
+            model_name: "qwen2.5-coder:7b".to_owned(),
+            verify_cmd: "pytest -q".to_owned(),
+            verify_cmds: vec!["pytest -q".to_owned()],
+            locked_paths: vec!["tests/".to_owned(), ".sisu/".to_owned()],
+        };
+        let milestone = PlannedMilestone {
+            id: "m1".to_owned(),
+            title: "Fix Customer config".to_owned(),
+            description: "Enable field name and wire alias validation on Customer.".to_owned(),
+            target_files: vec!["src/customer.py".to_owned()],
+            expected_symbols: vec!["Customer".to_owned()],
+            shard_index_ids: vec![],
+        };
+        // Deliberately simulate a narrow line-1 AST slice (just the import line, like Scenario B!).
+        let line1_slice = extract_repair_context(
+            Path::new("src/customer.py"),
+            full_source,
+            1,
+            EscalationLevel::LocalSlice,
+            600,
+        );
+        let full_targets = vec![("src/customer.py".to_owned(), full_source.to_owned())];
+        let prompt = build_repair_prompt(
+            &ws,
+            &milestone,
+            1,
+            3,
+            EscalationLevel::LocalSlice,
+            &[],
+            "AssertionError: validation mismatch",
+            &full_targets,
+            Some(&line1_slice),
+            &[],
+            &[],
+            &[],
+        );
+
+        // Must compose shared prompts guidance, original goal, FULL file content, AND focused AST slice.
+        assert!(prompt.contains("Mode: REPAIR"));
+        assert!(prompt.contains("Fix Customer alias validation in src/customer.py"));
+        assert!(prompt.contains("class Customer(BaseRecord):"));
+        assert!(prompt.contains("def format_customer_tag(c: Customer) -> str:"));
+        assert!(prompt.contains("Highlighted AST focus region"));
+        assert!(prompt.contains("from demo_lib import BaseRecord, ConfigDict, Field"));
+
+        // Internal checker enum/boilerplate names MUST be stripped from `repair_lookup` queries so
+        // `StubOrMissingSymbol` cannot false-match domain keywords like `MISSING`.
+        let checker_errs = vec![
+            StructuredError {
+                error_type: "StubOrMissingSymbol".to_owned(),
+                code: None,
+                file: Some("src/customer.py".to_owned()),
+                line: Some(1),
+                symbol: Some("ConfigDict".to_owned()),
+                message: "symbol 'ConfigDict' failed AST verification in [src/customer.py]: symbol declaration not found in target_files".to_owned(),
+                detail_tokens: vec!["symbol declaration not found in target_files".to_owned()],
+            },
+            StructuredError {
+                error_type: "VerificationError".to_owned(),
+                code: None,
+                file: None,
+                line: None,
+                symbol: None,
+                message: "no workspace changes detected in shadow.git".to_owned(),
+                detail_tokens: vec![],
+            },
+        ];
+
+        let query = build_repair_query(&checker_errs, Some(&line1_slice), EscalationLevel::LocalSlice);
+        assert!(!query.contains("StubOrMissingSymbol"));
+        assert!(!query.contains("VerificationError"));
+        assert!(!query.contains("symbol declaration not found"));
+        assert!(query.contains("ConfigDict"));
+
+        // Verify `repair_lookup` with that query does NOT false-match a `MISSING` sentinel record,
+        // and that generic `ImportError` does NOT promote an unrelated snippet over a targeted match.
+        let mut engine = SisuSearchEngine::open_in_memory().unwrap();
+        let pack = r#"
+{"index_id":"demo:1.0:missing_sentinel:01","pack_id":"python_demo_1_0","language":"python","framework":"demo","version":"1.0","kind":"symbol","topic":"sentinel","symbol":"MISSING","description":"Sentinel distinguishing omitted fields from None.","helper":"Import MISSING sentinel.","code":"from demo import MISSING","error_tags":["MISSING"],"related_ids":[]}
+{"index_id":"demo:1.0:config_dict_alias:01","pack_id":"python_demo_1_0","language":"python","framework":"demo","version":"1.0","kind":"gotcha","topic":"config","symbol":"ConfigDict","description":"Configure alias and field name validation with ConfigDict.","helper":"Use ConfigDict(validate_by_name=True, validate_by_alias=True).","code":"model_config = ConfigDict(validate_by_name=True, validate_by_alias=True)","error_tags":["ConfigError","missing"],"related_ids":[]}
+{"index_id":"demo:1.0:unrelated_import:01","pack_id":"python_demo_1_0","language":"python","framework":"demo","version":"1.0","kind":"gotcha","topic":"email","symbol":"EmailType","description":"EmailType requires an optional dependency package.","helper":"Install email extra.","code":"from demo import EmailType","error_tags":["ImportError"],"related_ids":[]}
+"#;
+        engine.ingest_jsonl_str(pack, Some("demo.jsonl")).unwrap();
+
+        let hits = engine
+            .repair_lookup(&query, &SearchFilter::for_pack("python_demo_1_0"), 3)
+            .unwrap();
+        assert!(!hits.hits.is_empty());
+        assert_eq!(hits.hits[0].index_id, "demo:1.0:config_dict_alias:01");
+        assert_ne!(hits.hits[0].index_id, "demo:1.0:missing_sentinel:01");
+
+        // Generic ImportError paired with ConfigDict must NOT rank EmailType ahead of ConfigDict.
+        let import_err_query = "ImportError ConfigDict validate_by_name";
+        let import_hits = engine
+            .repair_lookup(import_err_query, &SearchFilter::for_pack("python_demo_1_0"), 3)
+            .unwrap();
+        assert_eq!(import_hits.hits[0].index_id, "demo:1.0:config_dict_alias:01");
+    }
+
+    #[test]
+    fn repair_retry_prompt_includes_prior_failures_failed_hashes_and_strategy_shift_guidance() {
+        let ws = WorkspaceSpec {
+            goal: "Ensure Service.summary() returns a dict cleanly.".to_owned(),
+            language: crate::sisu_specs::Language::Python,
+            framework: None,
+            framework_version: None,
+            shard_id: None,
+            active_shard_ids: Vec::new(),
+            mode: crate::sisu_specs::ExecutionMode::Build,
+            model_source: "local:ollama".to_owned(),
+            model_name: "qwen2.5-coder:7b".to_owned(),
+            verify_cmd: "pytest -q".to_owned(),
+            verify_cmds: vec!["pytest -q".to_owned()],
+            locked_paths: vec!["tests/".to_owned(), ".sisu/".to_owned()],
+        };
+        let milestone = PlannedMilestone {
+            id: "m1".to_owned(),
+            title: "Fix Service.summary".to_owned(),
+            description: "Implement callable summary() on Service.".to_owned(),
+            target_files: vec!["src/service.py".to_owned()],
+            expected_symbols: vec!["Service".to_owned(), "Service.summary".to_owned()],
+            shard_index_ids: vec![],
+        };
+        let hash1 = "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff".to_owned();
+        let prior_attempts = vec![
+            RepairAttemptRecord {
+                attempt: 1,
+                escalation_level: EscalationLevel::LocalSlice,
+                parsed_errors: vec![],
+                ast_slice: None,
+                repair_query: "TypeError summary".to_owned(),
+                repair_hits_count: 0,
+                related_prereqs_count: 0,
+                repair_log_ids: vec![],
+                parse_ok: true,
+                parse_error: None,
+                path_check_ok: true,
+                patch_hash: Some(hash1.clone()),
+                skipped_duplicate: false,
+                syntax_precheck_failed: false,
+                verifier_exit_codes: vec![1],
+                gate_failure_reasons: vec![
+                    "verify command 'pytest -q' failed (exit 1): TypeError: 'dict' object is not callable"
+                        .to_owned(),
+                ],
+                checker_passed: false,
+            },
+            RepairAttemptRecord {
+                attempt: 2,
+                escalation_level: EscalationLevel::EnclosingScope,
+                parsed_errors: vec![],
+                ast_slice: None,
+                repair_query: "TypeError summary".to_owned(),
+                repair_hits_count: 0,
+                related_prereqs_count: 0,
+                repair_log_ids: vec![],
+                parse_ok: true,
+                parse_error: None,
+                path_check_ok: true,
+                patch_hash: Some(hash1.clone()),
+                skipped_duplicate: true,
+                syntax_precheck_failed: false,
+                verifier_exit_codes: vec![],
+                gate_failure_reasons: vec![format!(
+                    "Duplicate patch hash {hash1} was already tried and failed; generate a distinct fix."
+                )],
+                checker_passed: false,
+            },
+        ];
+
+        let prompt = build_repair_prompt_with_history(
+            &ws,
+            &milestone,
+            3,
+            3,
+            EscalationLevel::ParentContainer,
+            &[],
+            "TypeError: 'dict' object is not callable",
+            &[(
+                "src/service.py".to_owned(),
+                "class Service:\n    @property\n    def summary(self):\n        return {}\n"
+                    .to_owned(),
+            )],
+            None,
+            &[],
+            &[],
+            std::slice::from_ref(&hash1),
+            &prior_attempts,
+            true,
+        );
+
+        assert!(prompt.contains("ANTI-REPEAT & STRATEGY-SHIFT GUIDANCE:"));
+        assert!(prompt.contains("DUPLICATE REJECTED"));
+        assert!(prompt.contains("SAME ERROR REPEATED"));
+        assert!(prompt.contains("non-callable descriptors, properties"));
+        assert!(prompt.contains(&hash1));
+        assert!(prompt.contains("Attempt 1 [CHECKER hash 111122223333]"));
+        assert!(prompt.contains("TypeError: 'dict' object is not callable"));
+        assert!(prompt.contains("Attempt 2 [DUPLICATE hash 111122223333]"));
+    }
+
+    #[test]
+    fn extracts_concrete_error_anchors_across_languages_and_includes_them_in_repair_prompt() {
+        // 1. Python TypeError with failing assertion context line (`Service(7).summary()`).
+        let py_stderr = concat!(
+            "Traceback (most recent call last):\n",
+            "  File \"tests/test_svc.py\", line 4, in <module>\n",
+            "    assert Service(7).summary() == {'value': 7}\n",
+            "TypeError: 'dict' object is not callable\n",
+        );
+        let py_errs = parse_stderr_errors(py_stderr, Some("src/svc.py"));
+        let py_anchors = extract_error_anchors(&py_errs, py_stderr);
+        assert_eq!(py_anchors.len(), 1);
+        assert_eq!(py_anchors[0].error_type, "TypeError");
+        assert!(py_anchors[0].message.contains("'dict' object is not callable"));
+        assert!(py_anchors[0].referenced_symbols.iter().any(|s| s == "Service"));
+        assert!(py_anchors[0].referenced_symbols.iter().any(|s| s == "summary"));
+
+        // 2. Rust compile diagnostic (`error[E0599]`).
+        let rust_stderr = concat!(
+            "error[E0599]: no method named `to_dict` found for struct `RecordBox` in the current scope\n",
+            "  --> src/lib.rs:14:18\n",
+            "   |\n",
+            "14 |     record_box.to_dict()\n",
+        );
+        let rust_errs = parse_stderr_errors(rust_stderr, None);
+        let rust_anchors = extract_error_anchors(&rust_errs, rust_stderr);
+        assert_eq!(rust_anchors.len(), 1);
+        assert_eq!(rust_anchors[0].code.as_deref(), Some("E0599"));
+        assert_eq!(rust_anchors[0].file.as_deref(), Some("src/lib.rs"));
+        assert_eq!(rust_anchors[0].line, Some(14));
+        assert!(rust_anchors[0].referenced_symbols.iter().any(|s| s == "to_dict"));
+        assert!(rust_anchors[0].referenced_symbols.iter().any(|s| s == "RecordBox"));
+
+        // 3. TypeScript diagnostic (`TS2339`).
+        let ts_stderr =
+            "src/scene.ts(42,9): error TS2339: Property 'orbitRadius' does not exist on type 'CameraRig'.\n";
+        let ts_errs = parse_stderr_errors(ts_stderr, None);
+        let ts_anchors = extract_error_anchors(&ts_errs, ts_stderr);
+        assert_eq!(ts_anchors.len(), 1);
+        assert_eq!(ts_anchors[0].code.as_deref(), Some("TS2339"));
+        assert_eq!(ts_anchors[0].file.as_deref(), Some("src/scene.ts"));
+        assert_eq!(ts_anchors[0].line, Some(42));
+        assert!(ts_anchors[0].referenced_symbols.iter().any(|s| s == "orbitRadius"));
+        assert!(ts_anchors[0].referenced_symbols.iter().any(|s| s == "CameraRig"));
+
+        // 4. Fallback anchor when no structured parser matched raw tool stderr.
+        let raw_stderr = "check failed: missing export `compute_interval` in target\n";
+        let fallback_anchors = extract_error_anchors(&[], raw_stderr);
+        assert_eq!(fallback_anchors.len(), 1);
+        assert!(fallback_anchors[0].message.contains("compute_interval"));
+        assert!(fallback_anchors[0]
+            .referenced_symbols
+            .iter()
+            .any(|s| s == "compute_interval"));
+
+        // 5. Verify `build_repair_prompt` surfaces the targeted anchors prominently.
+        let ws = WorkspaceSpec {
+            goal: "Fix Service.summary()".to_owned(),
+            language: crate::sisu_specs::Language::Python,
+            framework: None,
+            framework_version: None,
+            shard_id: None,
+            active_shard_ids: Vec::new(),
+            mode: crate::sisu_specs::ExecutionMode::Build,
+            model_source: "local:ollama".to_owned(),
+            model_name: "qwen2.5-coder:7b".to_owned(),
+            verify_cmd: "pytest -q".to_owned(),
+            verify_cmds: vec!["pytest -q".to_owned()],
+            locked_paths: vec!["tests/".to_owned(), ".sisu/".to_owned()],
+        };
+        let milestone = PlannedMilestone {
+            id: "m1".to_owned(),
+            title: "Fix Service".to_owned(),
+            description: "Ensure summary() is callable".to_owned(),
+            target_files: vec!["src/svc.py".to_owned()],
+            expected_symbols: vec!["Service".to_owned(), "Service.summary".to_owned()],
+            shard_index_ids: vec![],
+        };
+        let prompt = build_repair_prompt(
+            &ws,
+            &milestone,
+            1,
+            3,
+            EscalationLevel::LocalSlice,
+            &py_errs,
+            py_stderr,
+            &[("src/svc.py".to_owned(), "class Service:\n    pass\n".to_owned())],
+            None,
+            &[],
+            &[],
+            &[],
+        );
+        assert!(prompt.contains("TARGETED FAILURE ANCHORS (FIX THESE DIRECTLY):"));
+        assert!(prompt.contains("TypeError"));
+        assert!(prompt.contains("'dict' object is not callable"));
+        assert!(prompt.contains("Service"));
+        assert!(prompt.contains("summary"));
     }
 }
