@@ -15,6 +15,7 @@ pub const CREDENTIALS_FILE_NAME: &str = "credentials.toml";
 pub const GLOBAL_CONFIG_FILE_NAME: &str = "config.toml";
 pub const GLOBAL_SHARDS_DIR_NAME: &str = "shards";
 pub const GLOBAL_CONFIG_SCHEMA_VERSION: u32 = 1;
+const DESKTOP_HOME_FILE_NAME: &str = "desktop-home.toml";
 
 const CREDENTIALS_TEMPLATE: &str = "\
 # Global Sisu API credentials — NEVER copy or commit into project folders.
@@ -43,6 +44,11 @@ const CREDENTIALS_TEMPLATE: &str = "\
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SisuHome {
     root: PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DesktopHomeSelection {
+    home: PathBuf,
 }
 
 /// Summary of global Sisu home initialization.
@@ -344,6 +350,46 @@ impl SisuHome {
 
     pub fn shards_dir(&self) -> PathBuf {
         self.root.join(GLOBAL_SHARDS_DIR_NAME)
+    }
+
+    /// Resolve a desktop-only home choice stored under the environment-resolved home.
+    /// The CLI's home resolution is unaffected by this file.
+    pub fn load_desktop_home(&self) -> Result<Option<Self>> {
+        let path = self.root.join(DESKTOP_HOME_FILE_NAME);
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+        };
+        let selection: DesktopHomeSelection =
+            toml::from_str(&raw).context("parse desktop Sisu home selection")?;
+        let home = Self::from_dir(selection.home)?;
+        if !home.root().is_absolute() || !home.root().is_dir() {
+            bail!("The saved desktop Sisu home is not an available directory");
+        }
+        Ok(Some(home))
+    }
+
+    /// Save a desktop-only home choice without initializing the unused default store.
+    pub fn save_desktop_home(&self, selected: Option<&Self>) -> Result<()> {
+        let path = self.root.join(DESKTOP_HOME_FILE_NAME);
+        let Some(selected) = selected else {
+            return match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
+            };
+        };
+        let root_existed = self.root.exists();
+        std::fs::create_dir_all(&self.root)?;
+        if !root_existed {
+            set_private_dir_permissions(&self.root)?;
+        }
+        let selection = DesktopHomeSelection {
+            home: selected.root.clone(),
+        };
+        let raw = toml::to_string(&selection).context("serialize desktop Sisu home selection")?;
+        crate::atomic_file::write_atomic(&path, raw.as_bytes(), true)
     }
 
     /// Idempotently bootstrap the global Sisu home folder (`~/.sisu/` or `$SISU_HOME/`):
@@ -733,6 +779,25 @@ mod tests {
             override_home.credentials_path(),
             Path::new("/opt/sisu-app/home/credentials.toml")
         );
+    }
+
+    #[test]
+    fn desktop_home_selection_preserves_the_env_resolved_store() {
+        let (dir, default) = temp_home("desktop-default");
+        let (selected_dir, selected) = temp_home("desktop-selected");
+        selected.ensure_initialized().unwrap();
+
+        assert_eq!(default.load_desktop_home().unwrap(), None);
+        default.save_desktop_home(Some(&selected)).unwrap();
+        assert_eq!(default.load_desktop_home().unwrap(), Some(selected.clone()));
+        assert!(!default.credentials_path().exists());
+        assert!(!default.config_path().exists());
+
+        default.save_desktop_home(None).unwrap();
+        assert_eq!(default.load_desktop_home().unwrap(), None);
+        assert!(selected.credentials_path().is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(selected_dir).unwrap();
     }
 
     #[test]

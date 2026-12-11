@@ -1,16 +1,15 @@
-use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use sisu::scripted_llm::FileScriptedLlm;
 use sisu::sisu_execution::judge::JudgeConfig;
 use sisu::sisu_execution::plan::PlanConfig;
 use sisu::sisu_execution::repair::RepairConfig;
 use sisu::sisu_execution::{
-    BoxFuture, ExecutionConfig, ExecutionLlm, ExecutionReport, ExecutionRunner, RigLlmClient,
+    ExecutionConfig, ExecutionLlm, ExecutionReport, ExecutionRunner, RigLlmClient,
 };
 use sisu::sisu_search::{SisuSearchEngine, build_shard_archive_from_jsonl, load_jsonl_file};
 use sisu::sisu_specs::{
@@ -257,41 +256,6 @@ struct PackShardArgs {
     output: Option<PathBuf>,
 }
 
-/// Deterministic scripted `ExecutionLlm` loaded from a JSON array of strings
-/// (used by `--scripted-llm` for offline CLI integration tests and CI).
-struct FileScriptedLlm {
-    responses: Mutex<VecDeque<String>>,
-}
-
-impl FileScriptedLlm {
-    fn from_json_file(path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read scripted LLM file {}", path.display()))?;
-        let items: Vec<String> = serde_json::from_str(&raw).with_context(|| {
-            format!(
-                "failed to parse scripted LLM JSON array in {}",
-                path.display()
-            )
-        })?;
-        Ok(Self {
-            responses: Mutex::new(items.into_iter().collect()),
-        })
-    }
-}
-
-impl ExecutionLlm for FileScriptedLlm {
-    fn complete<'a>(&'a self, _prompt: &'a str) -> BoxFuture<'a, Result<String>> {
-        let next = self
-            .responses
-            .lock()
-            .expect("scripted llm lock")
-            .pop_front();
-        Box::pin(async move {
-            next.ok_or_else(|| anyhow::anyhow!("scripted LLM ran out of responses"))
-        })
-    }
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -317,7 +281,9 @@ async fn main() -> Result<()> {
             let provider: ApiProvider = cli
                 .provider
                 .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("--save-api-key with --auth-status requires --provider"))?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("--save-api-key with --auth-status requires --provider")
+                })?
                 .parse()?;
             let key = cli
                 .api_key
@@ -394,7 +360,10 @@ async fn main() -> Result<()> {
         if !report.dependency_matches.is_empty() {
             println!("  dep matches   :");
             for m in &report.dependency_matches {
-                println!("    - {} ({}) => {}", m.dependency.name, m.dependency.source_file, m.outcome);
+                println!(
+                    "    - {} ({}) => {}",
+                    m.dependency.name, m.dependency.source_file, m.outcome
+                );
             }
         }
         println!(
@@ -493,9 +462,9 @@ fn run_load_flow(
                 saved.goal
             ))?
         }
-        None if !is_existing_sisu && (interactive || cli.interactive) => {
-            Some(prompt_required("User prompt (what do you want sisu to do in this project?)")?)
-        }
+        None if !is_existing_sisu && (interactive || cli.interactive) => Some(prompt_required(
+            "User prompt (what do you want sisu to do in this project?)",
+        )?),
         None => None,
     };
 
@@ -596,7 +565,10 @@ async fn run_execution_command(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    println!("[run] Search scope  : {:?}", search_filter.effective_pack_ids());
+    println!(
+        "[run] Search scope  : {:?}",
+        search_filter.effective_pack_ids()
+    );
 
     let primary_llm: Box<dyn ExecutionLlm> = match args.scripted_llm.as_deref() {
         Some(path) => {
@@ -708,7 +680,10 @@ fn run_pack_shard_command(args: PackShardArgs, sisu_home: &SisuHome) -> Result<(
 fn print_execution_report(report: &ExecutionReport) {
     println!("\n[run] Execution summary:");
     println!("  Goal          : {}", report.plan.goal);
-    println!("  Plan hits     : {}", report.plan.retrieved_plan_hits.len());
+    println!(
+        "  Plan hits     : {}",
+        report.plan.retrieved_plan_hits.len()
+    );
     if report.plan.replan_attempts > 0 {
         println!("  Re-plan tries : {}", report.plan.replan_attempts);
     }
@@ -800,7 +775,10 @@ fn print_loaded_workspace(loaded: &LoadedWorkspace, sisu_home: &SisuHome) {
 
     println!("\n[load] {}:", loaded.origin);
     println!("  Sisu home     : {}", loaded.sisu_home_dir.display());
-    println!("  Project dir   : {}", loaded.spec.location.project_path().display());
+    println!(
+        "  Project dir   : {}",
+        loaded.spec.location.project_path().display()
+    );
     println!("  Deps/Manifest : {deps}");
     println!(
         "  Isolated env  : {} (present: {})",
@@ -828,7 +806,10 @@ fn print_loaded_workspace(loaded: &LoadedWorkspace, sisu_home: &SisuHome) {
     if !loaded.dependency_matches.is_empty() {
         println!("  dep matches   :");
         for m in &loaded.dependency_matches {
-            println!("    - {} ({}) => {}", m.dependency.name, m.dependency.source_file, m.outcome);
+            println!(
+                "    - {} ({}) => {}",
+                m.dependency.name, m.dependency.source_file, m.outcome
+            );
         }
     }
     println!(
@@ -852,9 +833,7 @@ fn verify_rig_agent(spec: &SisuSpec, sisu_home: &SisuHome) {
             println!("[rig] Agent initialized and ready for sisu_execution.");
         }
         Err(err) => {
-            println!(
-                "[rig] Model config recorded, but client needs setup before execution: {err}"
-            );
+            println!("[rig] Model config recorded, but client needs setup before execution: {err}");
         }
     }
 }
@@ -863,7 +842,10 @@ fn print_auth_status(sisu_home: &SisuHome) -> Result<()> {
     println!("[sisu-home] Global Sisu directory:");
     println!("  Root          : {}", sisu_home.root().display());
     println!("  config.toml   : {}", sisu_home.config_path().display());
-    println!("  credentials   : {}", sisu_home.credentials_path().display());
+    println!(
+        "  credentials   : {}",
+        sisu_home.credentials_path().display()
+    );
     println!("  shards/       : {}", sisu_home.shards_dir().display());
     println!("\n[auth] Provider credential status:");
     for status in sisu_home.provider_statuses()? {

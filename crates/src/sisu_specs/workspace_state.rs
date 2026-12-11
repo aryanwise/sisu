@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::sisu_specs::language_config::Language;
+use crate::sisu_specs::SisuSpec;
+use crate::sisu_specs::language_config::{Language, LanguageConfig};
 use crate::sisu_specs::mode_config::ExecutionMode;
 use crate::sisu_specs::shards::FrameworkSpec;
-use crate::sisu_specs::SisuSpec;
 
 pub const SISU_DIR_NAME: &str = ".sisu";
 pub const SPEC_FILE_NAME: &str = "spec.toml";
@@ -42,30 +42,36 @@ pub struct WorkspaceSpec {
 
 impl WorkspaceSpec {
     pub fn from_spec(spec: &SisuSpec) -> Self {
-        let framework = spec.language.framework.as_ref().map(|fw| fw.name.clone());
-        let framework_version = spec
-            .language
-            .framework
-            .as_ref()
-            .map(|fw| fw.version.clone());
-        let shard_id = spec.language.shard_id();
+        Self {
+            goal: spec.mode.user_prompt.clone(),
+            mode: spec.mode.mode,
+            model_source: spec.model.source.spec_label(),
+            model_name: spec.model.model_name.clone(),
+            ..Self::for_language(&spec.language)
+        }
+    }
+
+    pub(crate) fn for_language(language: &LanguageConfig) -> Self {
+        let framework = language.framework.as_ref().map(|fw| fw.name.clone());
+        let framework_version = language.framework.as_ref().map(|fw| fw.version.clone());
+        let shard_id = language.shard_id();
         let active_shard_ids = shard_id.clone().into_iter().collect();
-        let verify_cmds = spec.language.verify_commands();
+        let verify_cmds = language.verify_commands();
         let verify_cmd = verify_cmds
             .first()
             .cloned()
-            .unwrap_or_else(|| spec.language.verify_command().to_owned());
+            .unwrap_or_else(|| language.verify_command().to_owned());
 
         Self {
-            goal: spec.mode.user_prompt.clone(),
-            language: spec.language.language,
+            goal: String::new(),
+            language: language.language,
             framework,
             framework_version,
             shard_id,
             active_shard_ids,
-            mode: spec.mode.mode,
-            model_source: spec.model.source.spec_label(),
-            model_name: spec.model.model_name.clone(),
+            mode: ExecutionMode::default(),
+            model_source: String::new(),
+            model_name: String::new(),
             verify_cmd,
             verify_cmds,
             locked_paths: vec!["tests/".to_owned(), ".sisu/".to_owned()],
@@ -433,7 +439,14 @@ pub fn save_workspace_state(project_dir: &Path, state: &WorkspaceState) -> Resul
 /// Create `<project_dir>/.sisu/`, `.sisu/shards/`, and write typed `spec.toml` and `state.toml`.
 /// Preserves an existing `state.toml` if one is already present.
 pub fn init_sisu_dir(project_dir: &Path, spec: &SisuSpec) -> Result<SisuDirReport> {
-    let spec_path = write_workspace_spec(project_dir, spec)?;
+    init_sisu_dir_record(project_dir, &WorkspaceSpec::from_spec(spec))
+}
+
+pub(crate) fn init_sisu_dir_record(
+    project_dir: &Path,
+    spec: &WorkspaceSpec,
+) -> Result<SisuDirReport> {
+    let spec_path = write_workspace_spec_record(project_dir, spec)?;
     let sisu_dir = project_dir.join(SISU_DIR_NAME);
     let state_path = sisu_dir.join(STATE_FILE_NAME);
     let shards_dir = sisu_dir.join(SHARDS_DIR_NAME);

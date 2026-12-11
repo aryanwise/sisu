@@ -185,6 +185,45 @@ impl SisuSpec {
         home: &SisuHome,
         extra_shards_dir: Option<&Path>,
     ) -> Result<WorkspaceInitReport> {
+        Self::initialize_workspace_record(
+            &self.location,
+            &self.language,
+            &WorkspaceSpec::from_spec(self),
+            home,
+            extra_shards_dir,
+        )
+    }
+
+    /// Bootstrap a workspace before the user has entered their first task.
+    /// The caller can leave model selection empty until the first run.
+    pub fn initialize_workspace_without_goal(
+        location: &ProjectLocation,
+        language: &LanguageConfig,
+        model: Option<&ModelConfig>,
+        home: &SisuHome,
+        extra_shards_dir: Option<&Path>,
+    ) -> Result<WorkspaceInitReport> {
+        let mut workspace_spec = WorkspaceSpec::for_language(language);
+        if let Some(model) = model {
+            workspace_spec.model_source = model.source.spec_label();
+            workspace_spec.model_name.clone_from(&model.model_name);
+        }
+        Self::initialize_workspace_record(
+            location,
+            language,
+            &workspace_spec,
+            home,
+            extra_shards_dir,
+        )
+    }
+
+    fn initialize_workspace_record(
+        location: &ProjectLocation,
+        language: &LanguageConfig,
+        workspace_spec: &WorkspaceSpec,
+        home: &SisuHome,
+        extra_shards_dir: Option<&Path>,
+    ) -> Result<WorkspaceInitReport> {
         let mut executed_steps = Vec::new();
 
         let home_report = home.ensure_initialized()?;
@@ -193,8 +232,8 @@ impl SisuSpec {
             home_report.root.display()
         ));
 
-        let project_dir = self.location.ensure_exists()?;
-        let lang_report = self.language.initialize_project(&project_dir)?;
+        let project_dir = location.ensure_exists()?;
+        let lang_report = language.initialize_project(&project_dir)?;
         executed_steps.extend(lang_report.executed_steps);
 
         let gitignore_path = location::ensure_minimal_gitignore(&project_dir)?;
@@ -203,7 +242,7 @@ impl SisuSpec {
             gitignore_path.display()
         ));
 
-        let sisu_dir = workspace_state::init_sisu_dir(&project_dir, self)?;
+        let sisu_dir = workspace_state::init_sisu_dir_record(&project_dir, workspace_spec)?;
         executed_steps.push(format!(
             "Write Sisu workspace files -> {}, {}, {}",
             sisu_dir.spec_path.display(),
@@ -213,12 +252,7 @@ impl SisuSpec {
 
         let search_dirs = home.shard_search_dirs(extra_shards_dir);
         let (shard_status, active_shard_ids, dependency_matches, unpacked_shards) =
-            resolve_and_unpack_shards(
-                &project_dir,
-                &self.language,
-                &search_dirs,
-                &mut executed_steps,
-            )?;
+            resolve_and_unpack_shards(&project_dir, language, &search_dirs, &mut executed_steps)?;
 
         // Persist canonical active shard IDs (explicit or auto-detected) into `.sisu/spec.toml`.
         sync_active_shard_ids(&project_dir, &active_shard_ids)?;
@@ -323,11 +357,17 @@ fn load_existing_sisu_workspace(
         .user_prompt
         .clone()
         .unwrap_or_else(|| saved_spec.goal.clone());
+    if overrides.user_prompt.is_none() && prompt_text.trim().is_empty() {
+        bail!("this workspace has no task yet; pass --prompt to set one");
+    }
     let mode = ModeConfig::new(mode_choice, prompt_text)?;
 
     let mut model = match overrides.model.clone() {
         Some(m) => m,
         None => {
+            if saved_spec.model_source.is_empty() || saved_spec.model_name.is_empty() {
+                bail!("this workspace has no model configured; specify a provider and model");
+            }
             let mut source = ModelSource::from_spec_label(&saved_spec.model_source)?;
             if let (ModelSource::Api { api_key, .. }, Some(key)) =
                 (&mut source, overrides.api_key.clone())

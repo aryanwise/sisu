@@ -1329,6 +1329,35 @@ impl ExecutionRunner {
         Self::search_filter_for_workspace(workspace_spec)
     }
 
+    /// Generate and validate a milestone plan with live progress and cooperative Stop.
+    /// Persists plan state and retrieval telemetry without running any verifier,
+    /// applying file edits, or creating a checkpoint. The caller must exclusively
+    /// own Sisu workspace writes and use a Tokio runtime with its time driver enabled.
+    pub async fn plan_observed(
+        &self,
+        project_dir: &Path,
+        workspace_spec: &WorkspaceSpec,
+        search: &SisuSearchEngine,
+        llm: &dyn ExecutionLlm,
+        cancel: &AtomicBool,
+        observer: &dyn Fn(ExecutionEvent),
+    ) -> Result<MilestonePlan> {
+        let progress = RunProgress::new(cancel, observer);
+        progress.check()?;
+        let mut state = load_workspace_state(project_dir)?;
+        let search_filter = Self::search_filter_for_workspace_dir(workspace_spec, project_dir);
+        self.plan_with_progress(
+            project_dir,
+            workspace_spec,
+            &search_filter,
+            search,
+            llm,
+            &mut state,
+            progress,
+        )
+        .await
+    }
+
     /// Run the full `plan -> build -> checker -> repair/rollback -> optional judge`
     /// pipeline on an initialized Sisu workspace using `llm` (and optional separate
     /// `judge_llm`; if `None` and `judge.enabled`, reuses `llm`).
@@ -1395,11 +1424,8 @@ impl ExecutionRunner {
         let mut state = load_workspace_state(project_dir)?;
         let search_filter = Self::search_filter_for_workspace_dir(&workspace_spec, project_dir);
 
-        // 1. Plan phase + deterministic plan gate.
-        progress.emit(|| ExecutionEvent::PlanStarted);
-        let planner = PlanGenerator::new(self.config.plan.clone());
-        let plan = planner
-            .generate_and_validate_observed(
+        let plan = self
+            .plan_with_progress(
                 project_dir,
                 &workspace_spec,
                 &search_filter,
@@ -1409,7 +1435,6 @@ impl ExecutionRunner {
                 progress,
             )
             .await?;
-        progress.emit(|| ExecutionEvent::PlanReady(plan.clone()));
 
         self.run_with_plan_observed(
             project_dir,
@@ -1424,6 +1449,33 @@ impl ExecutionRunner {
             progress,
         )
         .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn plan_with_progress(
+        &self,
+        project_dir: &Path,
+        workspace_spec: &WorkspaceSpec,
+        search_filter: &SearchFilter,
+        search: &SisuSearchEngine,
+        llm: &dyn ExecutionLlm,
+        state: &mut WorkspaceState,
+        progress: RunProgress<'_>,
+    ) -> Result<MilestonePlan> {
+        progress.emit(|| ExecutionEvent::PlanStarted);
+        let plan = PlanGenerator::new(self.config.plan.clone())
+            .generate_and_validate_observed(
+                project_dir,
+                workspace_spec,
+                search_filter,
+                search,
+                llm,
+                state,
+                progress,
+            )
+            .await?;
+        progress.emit(|| ExecutionEvent::PlanReady(plan.clone()));
+        Ok(plan)
     }
 
     /// Execute an already-validated [`MilestonePlan`] across all milestones.
@@ -2216,6 +2268,58 @@ mod tests {
             MilestoneStatus::Completed
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn observed_plan_records_pending_work_without_editing_a_dirty_workspace() {
+        let (base, project_dir, _, shadow_git, search) =
+            setup_python_test_workspace("observed-plan", vec!["false".to_owned()]);
+        let existing_file = project_dir.join("src/__init__.py");
+        let existing_content = "# Uncommitted project change\n";
+        std::fs::write(&existing_file, existing_content).unwrap();
+        assert!(!shadow_git.is_clean().unwrap());
+        let head = shadow_git.head_commit().unwrap();
+
+        let mut workspace_spec = load_workspace_spec(&project_dir).unwrap();
+        workspace_spec.mode = ExecutionMode::Plan;
+        let llm = ScriptedLlm::new(vec![
+            r#"{"milestones":[{"id":"m1","title":"Validate ranges","description":"Check start and end bounds","target_files":["src/bounds.py"],"expected_symbols":["valid"],"shard_index_ids":["demo:1.0:range_rule:01"]}]}"#,
+        ]);
+        let events = std::cell::RefCell::new(Vec::new());
+        let plan = ExecutionRunner::new(ExecutionConfig::default())
+            .plan_observed(
+                &project_dir,
+                &workspace_spec,
+                &search,
+                &llm,
+                &AtomicBool::new(false),
+                &|event| events.borrow_mut().push(event),
+            )
+            .await
+            .unwrap();
+
+        let events = events.into_inner();
+        assert!(matches!(events.first(), Some(ExecutionEvent::PlanStarted)));
+        assert!(matches!(events.last(), Some(ExecutionEvent::PlanReady(_))));
+        assert!(!plan.plan_log_ids.is_empty());
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::Retrieval { log_ids, .. } if log_ids == &plan.plan_log_ids
+        )));
+        assert_eq!(llm.prompts().len(), 1);
+        assert_eq!(shadow_git.head_commit().unwrap(), head);
+        assert_eq!(
+            std::fs::read_to_string(existing_file).unwrap(),
+            existing_content
+        );
+        assert!(!project_dir.join("src/bounds.py").exists());
+        let state = load_workspace_state(&project_dir).unwrap();
+        assert_eq!(
+            state.milestone("m1").unwrap().status,
+            MilestoneStatus::Pending
+        );
+        assert!(state.current_milestone.is_none());
         let _ = std::fs::remove_dir_all(&base);
     }
 
