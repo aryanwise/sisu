@@ -214,5 +214,106 @@ fn cli_pack_shard_and_run_pipeline_end_to_end_with_custom_sisu_home_and_verify_c
     );
     assert!(compat_stdout.contains("[rig] Agent initialized and ready for sisu_execution."));
 
+    // 7. Also verify native Groq and authenticated remote OpenAI-compat API config via env vars.
+    let groq_out = Command::new(sisu_bin())
+        .env("GROQ_API_KEY", "gsk-cli-smoke-1234")
+        .args([
+            "--sisu-home",
+            custom_home.to_str().unwrap(),
+            "--load",
+            project_dir.to_str().unwrap(),
+            "--source",
+            "api",
+            "--provider",
+            "groq",
+            "--model",
+            "llama-3.3-70b-versatile",
+        ])
+        .output()
+        .unwrap();
+    let groq_stdout = String::from_utf8_lossy(&groq_out.stdout);
+    assert!(
+        groq_out.status.success(),
+        "cli groq config failed:\n{groq_stdout}\n{}",
+        String::from_utf8_lossy(&groq_out.stderr)
+    );
+    assert!(groq_stdout.contains("Resolved API key from env:GROQ_API_KEY"));
+    assert!(groq_stdout.contains("[rig] Agent initialized and ready for sisu_execution."));
+
+    let remote_compat_out = Command::new(sisu_bin())
+        .env("OPENAI_COMPAT_API_KEY", "sk-remote-compat-9999")
+        .env("OPENAI_COMPAT_BASE_URL", "https://api.example.test/v1")
+        .args([
+            "--sisu-home",
+            custom_home.to_str().unwrap(),
+            "--load",
+            project_dir.to_str().unwrap(),
+            "--source",
+            "api",
+            "--provider",
+            "openai-compat",
+            "--model",
+            "custom-coder-32b",
+        ])
+        .output()
+        .unwrap();
+    let remote_compat_stdout = String::from_utf8_lossy(&remote_compat_out.stdout);
+    assert!(
+        remote_compat_out.status.success(),
+        "cli remote openai-compat config failed:\n{remote_compat_stdout}\n{}",
+        String::from_utf8_lossy(&remote_compat_out.stderr)
+    );
+    assert!(remote_compat_stdout.contains("Resolved API key from env:OPENAI_COMPAT_API_KEY"));
+    assert!(remote_compat_stdout.contains("[rig] Agent initialized and ready for sisu_execution."));
+
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn multi_clause_plan_lookup_on_pydantic_2_14_fixture_surfaces_all_three_requirements() {
+    use sisu::sisu_execution::plan::multi_clause_plan_lookup;
+    use sisu::sisu_search::SearchFilter;
+
+    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../data/packs/python/pydantic_2_14.jsonl");
+    assert!(
+        fixture_path.is_file(),
+        "expected fixture at {}",
+        fixture_path.display()
+    );
+
+    let mut engine = SisuSearchEngine::open_in_memory().unwrap();
+    engine.ingest_jsonl_file(&fixture_path).unwrap();
+
+    // Exact 3-clause Scenario A goal from doc/LIVE_QWEN_FEEDBACK.md.
+    let goal = concat!(
+        "Implement OrderPatch in src/order_patch.py using Pydantic v2.14: ",
+        "(1) order_id: int must use wire alias \"orderId\", accept input by either Python field name or wire alias (with wire alias taking precedence if both are provided), and emit \"orderId\" in validation JSON schema when by_alias=True is requested. ",
+        "(2) nickname must distinguish an omitted field from an explicit None value: when omitted, it defaults to Pydantic's public missing sentinel (imported directly from pydantic, not experimental modules) and is omitted from model_dump(), whereas nickname=None serializes as {\"nickname\": None}. ",
+        "(3) poll_interval: timedelta (default 5 seconds) must enforce that durations are exact multiples of 5 seconds via Pydantic field validation rather than custom validators. ",
+        "Do not modify tests/test_patch_api.py."
+    );
+
+    let filter = SearchFilter::for_pack("python_pydantic_2_14");
+    let (hits, log_ids) = multi_clause_plan_lookup(goal, &filter, &engine, 6).unwrap();
+    assert_eq!(hits.len(), 6);
+    assert_eq!(log_ids.len(), 4);
+
+    let ids: Vec<&str> = hits.iter().map(|h| h.index_id.as_str()).collect();
+    assert!(
+        ids.contains(&"pydantic:2.14:timedelta_multiple_of:01"),
+        "duration recipe must surface in top-6 hits; got: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"pydantic:2.14:missing_sentinel:01"),
+        "MISSING sentinel record must surface in top-6 hits; got: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"pydantic:2.14:validate_by_name_and_alias:01"),
+        "alias precedence recipe must surface in top-6 hits; got: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"pydantic:2.14:validation_schema_by_alias:01"),
+        "validation JSON schema by_alias recipe must surface in top-6 hits; got: {ids:?}"
+    );
 }

@@ -50,7 +50,7 @@ struct Cli {
     #[arg(long, short = 's', value_enum)]
     source: Option<SourceKind>,
 
-    /// Provider name (local: ollama, llamacpp, openai-compat | api: openai, anthropic, gemini, openrouter)
+    /// Provider name (local: ollama, llamacpp, openai-compat | api: openai, anthropic, gemini, openrouter, groq, openai-compat)
     #[arg(long)]
     provider: Option<String>,
 
@@ -77,6 +77,10 @@ struct Cli {
     /// Optional max output tokens
     #[arg(long)]
     max_tokens: Option<u64>,
+
+    /// Optional context window size (Ollama `options.num_ctx`; defaults to 8192 for local Ollama)
+    #[arg(long)]
+    num_ctx: Option<u32>,
 
     /// Project language (python, typescript, rust)
     #[arg(long, value_enum)]
@@ -157,7 +161,7 @@ struct RunArgs {
     #[arg(long, short = 's', value_enum)]
     source: Option<SourceKind>,
 
-    /// Provider override (local: ollama, llamacpp, openai-compat | api: openai, anthropic, gemini, openrouter)
+    /// Provider override (local: ollama, llamacpp, openai-compat | api: openai, anthropic, gemini, openrouter, groq, openai-compat)
     #[arg(long)]
     provider: Option<String>,
 
@@ -180,6 +184,10 @@ struct RunArgs {
     /// Optional max output tokens
     #[arg(long)]
     max_tokens: Option<u64>,
+
+    /// Optional context window size (Ollama `options.num_ctx`; defaults to 8192 for local Ollama)
+    #[arg(long)]
+    num_ctx: Option<u32>,
 
     /// Override deterministic verification command(s) for checker/ (repeatable)
     #[arg(long = "verify-cmd", value_name = "CMD")]
@@ -502,6 +510,7 @@ fn run_load_flow(
         verify_cmds: (!cli.verify_cmds.is_empty()).then_some(cli.verify_cmds),
         temperature: cli.temperature,
         max_tokens: cli.max_tokens,
+        num_ctx: cli.num_ctx,
     };
 
     SisuSpec::load_workspace_with_home(&resolved_dir, overrides, sisu_home)
@@ -549,6 +558,7 @@ async fn run_execution_command(
         verify_cmds: (!args.verify_cmds.is_empty()).then_some(args.verify_cmds),
         temperature: args.temperature,
         max_tokens: args.max_tokens,
+        num_ctx: args.num_ctx,
     };
 
     let loaded = SisuSpec::load_workspace_with_home(&args.project, overrides, sisu_home)?;
@@ -699,6 +709,9 @@ fn print_execution_report(report: &ExecutionReport) {
     println!("\n[run] Execution summary:");
     println!("  Goal          : {}", report.plan.goal);
     println!("  Plan hits     : {}", report.plan.retrieved_plan_hits.len());
+    if report.plan.replan_attempts > 0 {
+        println!("  Re-plan tries : {}", report.plan.replan_attempts);
+    }
     println!("  Milestones    : {}", report.milestone_runs.len());
     for run in &report.milestone_runs {
         let repairs = run
@@ -731,6 +744,45 @@ fn print_execution_report(report: &ExecutionReport) {
             repairs,
             judge_str,
             run.final_snapshot.as_deref().unwrap_or("none")
+        );
+        if let Some(ref repair) = run.repair_outcome {
+            for att in &repair.attempts {
+                let hash_short = att
+                    .patch_hash
+                    .as_deref()
+                    .map(|h| &h[..h.len().min(8)])
+                    .unwrap_or("-");
+                println!(
+                    "        attempt {} ({:?}) | parse:{} | syntax_err:{} | dup:{} | exits:{:?} | passed:{} | hash:{}{}",
+                    att.attempt,
+                    att.escalation_level,
+                    if att.parse_ok { "ok" } else { "err" },
+                    att.syntax_precheck_failed,
+                    att.skipped_duplicate,
+                    att.verifier_exit_codes,
+                    att.checker_passed,
+                    hash_short,
+                    if let Some(ref err) = att.parse_error {
+                        format!(" | parse_err: {err}")
+                    } else if !att.gate_failure_reasons.is_empty() {
+                        format!(" | gate: {}", att.gate_failure_reasons.join("; "))
+                    } else {
+                        String::new()
+                    }
+                );
+            }
+        }
+    }
+    if let Some(ref phase) = report.final_state.last_failed_phase {
+        println!(
+            "  Failed phase  : {}{}",
+            phase,
+            report
+                .final_state
+                .last_error
+                .as_deref()
+                .map(|e| format!(" ({e})"))
+                .unwrap_or_default()
         );
     }
     println!("  All passed    : {}", report.all_passed);
@@ -895,7 +947,8 @@ fn build_new_spec(cli: Cli, interactive: bool) -> Result<SisuSpec> {
         cli.temperature,
         cli.max_tokens,
         interactive,
-    )?;
+    )?
+    .with_num_ctx(cli.num_ctx);
 
     // 3. Language + optional framework/version
     let language_choice = match cli.language {
@@ -1032,7 +1085,7 @@ fn resolve_model_config(
             let provider_str = match provider {
                 Some(p) => p,
                 None if interactive => prompt_with_default(
-                    "API provider (openai/anthropic/gemini/openrouter)",
+                    "API provider (openai/anthropic/gemini/openrouter/groq/openai-compat)",
                     "openai",
                 )?,
                 None => "openai".to_owned(),
