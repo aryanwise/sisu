@@ -1,0 +1,20 @@
+[package]
+name = "sisu-ui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[workspace]
+resolver = "3"
+
+[[bin]]
+name = "sisu-ui"
+path = "main.rs"
+
+[dependencies]
+anyhow = "1"
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+sisu = { path = "../.." }
+tokio = { version = "1", features = ["rt", "time"] }
+unicode-segmentation = "1"

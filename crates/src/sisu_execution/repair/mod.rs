@@ -10,7 +10,7 @@ use crate::sisu_execution::ast::{
 use crate::sisu_execution::checker::{CheckReport, MilestoneChecker, MilestoneGateFailure};
 use crate::sisu_execution::plan::PlannedMilestone;
 use crate::sisu_execution::{
-    ExecutionLlm, ExecutionPhase, FileEdit, LlmRequestOptions, apply_edits_safely,
+    ExecutionLlm, ExecutionPhase, FileEdit, apply_edits_safely,
     compute_patch_hash, is_path_locked, normalize_rel_path, parse_edit_batch_response,
 };
 use crate::sisu_search::{BuildSnippet, RepairHit, SearchFilter, SisuSearchEngine};
@@ -143,6 +143,41 @@ impl RepairLoop {
         llm: &dyn ExecutionLlm,
         state: &mut WorkspaceState,
     ) -> Result<RepairOutcome> {
+        self.run_observed(
+            project_dir,
+            workspace_spec,
+            language,
+            milestone,
+            checkpoint_commit,
+            initial_failure,
+            search_filter,
+            shadow_git,
+            checker,
+            search,
+            llm,
+            state,
+            super::RunProgress::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_observed(
+        &self,
+        project_dir: &Path,
+        workspace_spec: &WorkspaceSpec,
+        language: &LanguageConfig,
+        milestone: &PlannedMilestone,
+        checkpoint_commit: &str,
+        initial_failure: &CheckReport,
+        search_filter: &SearchFilter,
+        shadow_git: &ShadowGit,
+        checker: &MilestoneChecker,
+        search: &SisuSearchEngine,
+        llm: &dyn ExecutionLlm,
+        state: &mut WorkspaceState,
+        progress: super::RunProgress<'_>,
+    ) -> Result<RepairOutcome> {
         let mut attempts = Vec::new();
         let mut last_verifier_stderr = initial_failure.combined_stderr.clone();
         let mut last_verifier_stdout = initial_failure.combined_stdout.clone();
@@ -152,6 +187,12 @@ impl RepairLoop {
         let mut prev_error_signature: Option<String> = None;
 
         for attempt in 1..=self.config.max_retries {
+            progress.check()?;
+            progress.emit(|| super::ExecutionEvent::RepairStarted {
+                milestone_id: milestone.id.clone(),
+                attempt,
+                max_attempts: self.config.max_retries,
+            });
             let level = EscalationLevel::for_attempt(attempt);
 
             // 1. Parse stderr + checker gate failures into structured diagnostics,
@@ -216,6 +257,8 @@ impl RepairLoop {
                     }
                 }
             }
+            progress.retrieval(Some(&milestone.id), Some(attempt), &repair_log_ids);
+            progress.check()?;
 
             let prompt_stderr = match transient_feedback.as_deref() {
                 Some(note) if !last_verifier_stderr.trim().is_empty() => {
@@ -244,8 +287,8 @@ impl RepairLoop {
                 &attempts,
                 repeated_same_error,
             );
-            let raw_response = llm
-                .complete_with_options(&prompt, LlmRequestOptions::for_phase(ExecutionPhase::Repair))
+            let raw_response = progress
+                .complete(llm, &prompt, ExecutionPhase::Repair)
                 .await
                 .with_context(|| {
                     format!(
@@ -282,6 +325,7 @@ impl RepairLoop {
                     };
                     state.record_repair_diagnostic(&milestone.id, rec.to_state_log());
                     let _ = save_workspace_state(project_dir, state);
+                    progress.repair_finished(&milestone.id, &rec);
                     attempts.push(rec);
                     transient_feedback = Some(parse_err);
                     continue;
@@ -312,6 +356,7 @@ impl RepairLoop {
                     };
                     state.record_repair_diagnostic(&milestone.id, rec.to_state_log());
                     let _ = save_workspace_state(project_dir, state);
+                    progress.repair_finished(&milestone.id, &rec);
                     attempts.push(rec);
                     transient_feedback = Some(parse_err);
                     continue;
@@ -349,6 +394,7 @@ impl RepairLoop {
                 };
                 state.record_repair_diagnostic(&milestone.id, rec.to_state_log());
                 let _ = save_workspace_state(project_dir, state);
+                progress.repair_finished(&milestone.id, &rec);
                 attempts.push(rec);
                 transient_feedback = Some(reason);
                 continue;
@@ -383,6 +429,7 @@ impl RepairLoop {
                 };
                 state.record_repair_diagnostic(&milestone.id, rec.to_state_log());
                 let _ = save_workspace_state(project_dir, state);
+                progress.repair_finished(&milestone.id, &rec);
                 attempts.push(rec);
                 transient_feedback = Some(reasons.join("\n"));
                 continue;
@@ -394,6 +441,7 @@ impl RepairLoop {
             } else {
                 None
             };
+            progress.check()?;
             if let Err(err) = apply_edits_safely(
                 project_dir,
                 &edits,
@@ -426,12 +474,13 @@ impl RepairLoop {
                 };
                 state.record_repair_diagnostic(&milestone.id, rec.to_state_log());
                 let _ = save_workspace_state(project_dir, state);
+                progress.repair_finished(&milestone.id, &rec);
                 attempts.push(rec);
                 transient_feedback = Some(reason);
                 continue;
             }
 
-            let check = checker.verify_milestone(
+            let check = checker.verify_milestone_observed(
                 project_dir,
                 workspace_spec,
                 language,
@@ -442,6 +491,8 @@ impl RepairLoop {
                 &repair_log_ids,
                 state,
                 true,
+                progress,
+                Some(attempt),
             )?;
 
             let passed = check.passed;
@@ -470,6 +521,7 @@ impl RepairLoop {
             };
             state.record_repair_diagnostic(&milestone.id, rec.to_state_log());
             save_workspace_state(project_dir, state)?;
+            progress.repair_finished(&milestone.id, &rec);
             attempts.push(rec);
 
             if passed {
@@ -491,6 +543,7 @@ impl RepairLoop {
         }
 
         // 9. Retries exhausted -> clean rollback via `.sisu/shadow.git` and persist terminal state.
+        progress.check()?;
         let rolled_head = shadow_git.rollback(checkpoint_commit)?;
         let last_attempt = attempts.last();
         let last_summary = last_attempt

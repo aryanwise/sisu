@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::sisu_search::schema::{
@@ -83,6 +83,15 @@ pub struct SearchDb {
 }
 
 impl SearchDb {
+    /// Open an existing database for inspection without creating or migrating it.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| {
+                format!("failed to open SQLite database {} for inspection", path.display())
+            })?;
+        Ok(Self { conn })
+    }
+
     /// Open or create a persistent SQLite search database at `path` (e.g. `.sisu/sisu.db`).
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {

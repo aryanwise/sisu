@@ -3,11 +3,13 @@ pub mod build;
 pub mod checker;
 pub mod judge;
 pub mod plan;
+mod progress;
 pub mod repair;
 
 use std::future::Future;
 use std::path::{Component, Path};
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -32,6 +34,9 @@ use crate::sisu_specs::workspace_state::{
     WorkspaceSpec, WorkspaceState, load_workspace_spec, load_workspace_state, save_workspace_state,
 };
 use crate::sisu_specs::SisuSpec;
+
+pub use progress::{ExecutionCancelled, ExecutionEvent};
+use progress::RunProgress;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -1147,22 +1152,49 @@ pub fn apply_edits_safely(
                 );
             }
         }
+        validate_edit_path(project_dir, &norm)?;
         validated.push((norm, &edit.content));
     }
 
     let mut applied = Vec::with_capacity(validated.len());
     for (norm, content) in validated {
+        validate_edit_path(project_dir, &norm)?;
         let full = project_dir.join(&norm);
         if let Some(parent) = full.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create parent dirs for {}", full.display()))?;
         }
-        std::fs::write(&full, content)
+        crate::atomic_file::write_atomic(&full, content.as_bytes(), false)
             .with_context(|| format!("failed to write edited file {}", full.display()))?;
         applied.push(norm);
     }
 
     Ok(applied)
+}
+
+fn validate_edit_path(project_dir: &Path, relative_path: &str) -> Result<()> {
+    let mut resolved = project_dir.to_owned();
+    let mut components = Path::new(relative_path).components().peekable();
+    while let Some(component) = components.next() {
+        resolved.push(component.as_os_str());
+        match std::fs::symlink_metadata(&resolved) {
+            Ok(metadata) if metadata.is_symlink() => {
+                bail!("refused to write through symbolic link {}", resolved.display());
+            }
+            Ok(metadata) if components.peek().is_some() && !metadata.is_dir() => {
+                bail!("edit parent is not a directory: {}", resolved.display());
+            }
+            Ok(metadata) if components.peek().is_none() && !metadata.is_file() => {
+                bail!("edit target is not a regular file: {}", resolved.display());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to check {}", resolved.display()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Compute a deterministic SHA-256 hex digest over a sorted batch of [`FileEdit`]s
@@ -1308,24 +1340,78 @@ impl ExecutionRunner {
         llm: &dyn ExecutionLlm,
         judge_llm: Option<&dyn ExecutionLlm>,
     ) -> Result<ExecutionReport> {
+        self.run_pipeline(
+            project_dir,
+            language,
+            search,
+            llm,
+            judge_llm,
+            RunProgress::default(),
+        )
+        .await
+    }
+
+    /// Run with live progress and cooperative Stop. The caller must exclusively
+    /// own workspace mutations for the duration of this call. An observed run
+    /// starts with a clean shadow worktree so an interrupted milestone can be restored.
+    /// Drive this future with a Tokio runtime with its time driver enabled.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_observed(
+        &self,
+        project_dir: &Path,
+        language: &LanguageConfig,
+        search: &SisuSearchEngine,
+        llm: &dyn ExecutionLlm,
+        judge_llm: Option<&dyn ExecutionLlm>,
+        cancel: &AtomicBool,
+        observer: &dyn Fn(ExecutionEvent),
+    ) -> Result<ExecutionReport> {
+        self.run_pipeline(
+            project_dir,
+            language,
+            search,
+            llm,
+            judge_llm,
+            RunProgress::new(cancel, observer),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_pipeline(
+        &self,
+        project_dir: &Path,
+        language: &LanguageConfig,
+        search: &SisuSearchEngine,
+        llm: &dyn ExecutionLlm,
+        judge_llm: Option<&dyn ExecutionLlm>,
+        progress: RunProgress<'_>,
+    ) -> Result<ExecutionReport> {
+        progress.check()?;
+        if progress.observed() && !ShadowGit::new(project_dir).is_clean()? {
+            bail!("save or restore working changes before starting an observed execution");
+        }
         let workspace_spec = load_workspace_spec(project_dir)?;
         let mut state = load_workspace_state(project_dir)?;
         let search_filter = Self::search_filter_for_workspace_dir(&workspace_spec, project_dir);
 
         // 1. Plan phase + deterministic plan gate.
+        progress.emit(|| ExecutionEvent::PlanStarted);
         let planner = PlanGenerator::new(self.config.plan.clone());
         let plan = planner
-            .generate_and_validate(
+            .generate_and_validate_observed(
                 project_dir,
                 &workspace_spec,
                 &search_filter,
                 search,
                 llm,
                 &mut state,
+                progress,
             )
             .await?;
+        progress.emit(|| ExecutionEvent::PlanReady(plan.clone()));
 
-        self.run_with_plan(
+        self.run_with_plan_observed(
             project_dir,
             &workspace_spec,
             language,
@@ -1335,6 +1421,7 @@ impl ExecutionRunner {
             llm,
             judge_llm,
             state,
+            progress,
         )
         .await
     }
@@ -1351,8 +1438,38 @@ impl ExecutionRunner {
         search: &SisuSearchEngine,
         llm: &dyn ExecutionLlm,
         judge_llm: Option<&dyn ExecutionLlm>,
-        mut state: WorkspaceState,
+        state: WorkspaceState,
     ) -> Result<ExecutionReport> {
+        self.run_with_plan_observed(
+            project_dir,
+            workspace_spec,
+            language,
+            search_filter,
+            plan,
+            search,
+            llm,
+            judge_llm,
+            state,
+            RunProgress::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_with_plan_observed(
+        &self,
+        project_dir: &Path,
+        workspace_spec: &WorkspaceSpec,
+        language: &LanguageConfig,
+        search_filter: &SearchFilter,
+        plan: MilestonePlan,
+        search: &SisuSearchEngine,
+        llm: &dyn ExecutionLlm,
+        judge_llm: Option<&dyn ExecutionLlm>,
+        mut state: WorkspaceState,
+        progress: RunProgress<'_>,
+    ) -> Result<ExecutionReport> {
+        progress.check()?;
         let shadow_git = ShadowGit::new(project_dir);
         let (mut current_checkpoint, _) = shadow_git.ensure_initialized()?;
 
@@ -1370,221 +1487,301 @@ impl ExecutionRunner {
         let mut all_passed = true;
 
         for milestone in &plan.milestones {
+            progress.check()?;
+            if progress.observed() && !shadow_git.is_clean()? {
+                bail!("workspace has working changes between milestones");
+            }
             let mut active_milestone = milestone.clone();
+            let starting_steps = progress.observed().then(|| state.completed_steps.clone());
             state.upsert_milestone(active_milestone.id.clone(), active_milestone.title.clone());
             state.start_milestone(&active_milestone.id, Some(current_checkpoint.clone()))?;
             save_workspace_state(project_dir, &state)?;
+            progress.emit(|| ExecutionEvent::MilestoneStarted {
+                milestone: active_milestone.clone(),
+                checkpoint: current_checkpoint.clone(),
+            });
 
-            // Forward real verified on-disk workspace state from prior passing milestones.
-            let verified_ctx =
-                VerifiedWorkspaceContext::from_disk(project_dir, &verified_files_so_far, &state);
+            let outcome: Result<MilestoneRunReport> = async {
+                // Forward real verified on-disk workspace state from prior passing milestones.
+                let verified_ctx =
+                    VerifiedWorkspaceContext::from_disk(project_dir, &verified_files_so_far, &state);
 
-            // 2. Build phase (hydrate full code + 1-hop prereqs via `build_fetch` & apply edits).
-            let build_outcome = match builder
-                .execute_milestone(
-                    project_dir,
-                    workspace_spec,
-                    &active_milestone,
-                    &verified_ctx,
-                    search,
-                    llm,
-                )
-                .await
-            {
-                Ok(out) => out,
-                Err(err) => {
-                    state.record_phase_failure(
-                        Some(&active_milestone.id),
-                        ExecutionPhase::Build.as_str(),
-                        err.to_string(),
-                        None,
-                        false,
-                    );
-                    let _ = save_workspace_state(project_dir, &state);
-                    return Err(err);
-                }
-            };
-
-            // Combine plan + build retrieval log IDs so `checker_passed` updates telemetry cleanly.
-            let mut telemetry_ids = plan.plan_log_ids.clone();
-            telemetry_ids.extend(&build_outcome.build_log_ids);
-
-            // 3. Deterministic anti-hallucination & anti-cheating milestone checker.
-            let mut initial_check = match checker.verify_milestone(
-                project_dir,
-                workspace_spec,
-                language,
-                &active_milestone,
-                &current_checkpoint,
-                &shadow_git,
-                search,
-                &telemetry_ids,
-                &mut state,
-                true,
-            ) {
-                Ok(check) => check,
-                Err(err) => {
-                    state.record_phase_failure(
-                        Some(&active_milestone.id),
-                        "checker",
-                        err.to_string(),
-                        None,
-                        false,
-                    );
-                    let _ = save_workspace_state(project_dir, &state);
-                    return Err(err);
-                }
-            };
-
-            // Anti-destruction guard: if ALL verification commands passed (`exit_code == 0`),
-            // diff is non-empty, syntax is valid, real non-stub local declarations exist, and
-            // the ONLY checker failure(s) are `expected_symbols` that are confirmed imports in
-            // `target_files`, reconcile the milestone's expected_symbols cleanly instead of
-            // overwriting passing code with destructive repair rewrites.
-            if !initial_check.passed {
-                if let Some(reconciled) = reconcile_imported_only_symbol_mismatch(
-                    project_dir,
-                    &active_milestone,
-                    &initial_check,
-                ) {
-                    active_milestone = reconciled;
-                    initial_check = checker.verify_milestone(
+                // 2. Build phase (hydrate full code + 1-hop prereqs via `build_fetch` & apply edits).
+                progress.phase(&active_milestone.id, "build");
+                let build_outcome = match builder
+                    .execute_milestone_observed(
                         project_dir,
                         workspace_spec,
-                        language,
                         &active_milestone,
-                        &current_checkpoint,
-                        &shadow_git,
+                        &verified_ctx,
                         search,
-                        &telemetry_ids,
-                        &mut state,
-                        true,
-                    )?;
-                }
-            }
-
-            let mut final_passed = initial_check.passed;
-            let mut final_snapshot = initial_check.snapshot_commit.clone();
-            let mut repair_outcome = None;
-
-            // 4. Trigger bounded Repair Loop (with AST escalation & rollback) on checker failure.
-            if !initial_check.passed {
-                // If all verification commands passed and only a non-imported plan symbol
-                // expectation failed, avoid destroying passing code by skipping destructive
-                // repair rewrites when no runtime/compiler error exists.
-                if is_plan_only_symbol_mismatch_with_passing_verifier(&initial_check) {
-                    let failure_summary = initial_check
-                        .failures
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    state.record_phase_failure(
-                        Some(&active_milestone.id),
-                        "checker",
-                        format!(
-                            "plan expected_symbols mismatch while verify_cmds passed (preserved passing code): {failure_summary}"
-                        ),
-                        None,
-                        false,
-                    );
-                    save_workspace_state(project_dir, &state)?;
-                } else {
-                    if !build_outcome.edits.is_empty() {
-                        let initial_failed_hash = compute_patch_hash(&build_outcome.edits);
-                        state.record_failed_hash(initial_failed_hash);
+                        llm,
+                        progress,
+                    )
+                    .await
+                {
+                    Ok(out) => out,
+                    Err(err) => {
+                        state.record_phase_failure(
+                            Some(&active_milestone.id),
+                            ExecutionPhase::Build.as_str(),
+                            err.to_string(),
+                            None,
+                            false,
+                        );
                         let _ = save_workspace_state(project_dir, &state);
+                        return Err(err);
                     }
-                    let outcome = match repair_loop
-                        .run(
-                            project_dir,
-                            workspace_spec,
-                            language,
-                            &active_milestone,
-                            &current_checkpoint,
-                            &initial_check,
-                            search_filter,
-                            &shadow_git,
-                            &checker,
-                            search,
-                            llm,
-                            &mut state,
-                        )
-                        .await
-                    {
-                        Ok(out) => out,
-                        Err(err) => {
-                            state.record_phase_failure(
-                                Some(&active_milestone.id),
-                                ExecutionPhase::Repair.as_str(),
-                                err.to_string(),
-                                None,
-                                false,
-                            );
-                            let _ = save_workspace_state(project_dir, &state);
-                            return Err(err);
-                        }
-                    };
-                    final_passed = outcome.recovered;
-                    if let Some(ref check) = outcome.final_check {
-                        final_snapshot = check.snapshot_commit.clone();
-                    }
-                    repair_outcome = Some(outcome);
-                }
-            }
+                };
 
-            // 5. Optional Judge runs ONLY after `checker/` passes and when enabled.
-            let mut judge_outcome = None;
-            if final_passed && self.config.judge.enabled {
-                if let Some(passing_snap) = final_snapshot.as_deref() {
-                    let effective_judge = judge_llm.unwrap_or(llm);
-                    let j_out = match judge
-                        .review_and_optionally_revise(
+                // Combine plan + build retrieval log IDs so `checker_passed` updates telemetry cleanly.
+                let mut telemetry_ids = plan.plan_log_ids.clone();
+                telemetry_ids.extend(&build_outcome.build_log_ids);
+
+                // 3. Deterministic anti-hallucination & anti-cheating milestone checker.
+                progress.phase(&active_milestone.id, "checker");
+                let mut initial_check = match checker.verify_milestone_observed(
+                    project_dir,
+                    workspace_spec,
+                    language,
+                    &active_milestone,
+                    &current_checkpoint,
+                    &shadow_git,
+                    search,
+                    &telemetry_ids,
+                    &mut state,
+                    true,
+                    progress,
+                    None,
+                ) {
+                    Ok(check) => check,
+                    Err(err) => {
+                        state.record_phase_failure(
+                            Some(&active_milestone.id),
+                            "checker",
+                            err.to_string(),
+                            None,
+                            false,
+                        );
+                        let _ = save_workspace_state(project_dir, &state);
+                        return Err(err);
+                    }
+                };
+
+                // Anti-destruction guard: if ALL verification commands passed (`exit_code == 0`),
+                // diff is non-empty, syntax is valid, real non-stub local declarations exist, and
+                // the ONLY checker failure(s) are `expected_symbols` that are confirmed imports in
+                // `target_files`, reconcile the milestone's expected_symbols cleanly instead of
+                // overwriting passing code with destructive repair rewrites.
+                if !initial_check.passed {
+                    if let Some(reconciled) = reconcile_imported_only_symbol_mismatch(
+                        project_dir,
+                        &active_milestone,
+                        &initial_check,
+                    ) {
+                        active_milestone = reconciled;
+                        initial_check = checker.verify_milestone_observed(
                             project_dir,
                             workspace_spec,
                             language,
                             &active_milestone,
                             &current_checkpoint,
-                            passing_snap,
                             &shadow_git,
-                            &checker,
                             search,
-                            llm,
-                            effective_judge,
+                            &telemetry_ids,
                             &mut state,
-                        )
-                        .await
-                    {
-                        Ok(out) => out,
-                        Err(err) => {
-                            state.record_phase_failure(
-                                Some(&active_milestone.id),
-                                ExecutionPhase::Judge.as_str(),
-                                err.to_string(),
-                                None,
-                                false,
-                            );
+                            true,
+                            progress,
+                            None,
+                        )?;
+                    }
+                }
+
+                progress.emit(|| ExecutionEvent::CheckFinished {
+                    milestone_id: active_milestone.id.clone(),
+                    report: initial_check.clone(),
+                });
+                let failed_patch = (progress.observed() && !initial_check.passed)
+                    .then(|| shadow_git.diff_patch_from(&current_checkpoint, 24_000).ok())
+                    .flatten();
+                let mut final_passed = initial_check.passed;
+                let mut final_snapshot = initial_check.snapshot_commit.clone();
+                let mut repair_outcome = None;
+
+                // 4. Trigger bounded Repair Loop (with AST escalation & rollback) on checker failure.
+                if !initial_check.passed {
+                    // If all verification commands passed and only a non-imported plan symbol
+                    // expectation failed, avoid destroying passing code by skipping destructive
+                    // repair rewrites when no runtime/compiler error exists.
+                    if is_plan_only_symbol_mismatch_with_passing_verifier(&initial_check) {
+                        let failure_summary = initial_check
+                            .failures
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        state.record_phase_failure(
+                            Some(&active_milestone.id),
+                            "checker",
+                            format!(
+                                "plan expected_symbols mismatch while verify_cmds passed (preserved passing code): {failure_summary}"
+                            ),
+                            None,
+                            false,
+                        );
+                        save_workspace_state(project_dir, &state)?;
+                    } else {
+                        if !build_outcome.edits.is_empty() {
+                            let initial_failed_hash = compute_patch_hash(&build_outcome.edits);
+                            state.record_failed_hash(initial_failed_hash);
                             let _ = save_workspace_state(project_dir, &state);
-                            return Err(err);
                         }
-                    };
-                    if j_out.revision_passed_checker {
-                        if let Some(ref rev_check) = j_out.revised_check {
-                            if let Some(ref snap) = rev_check.snapshot_commit {
-                                final_snapshot = Some(snap.clone());
+                        progress.phase(&active_milestone.id, "repair");
+                        let outcome = match repair_loop
+                            .run_observed(
+                                project_dir,
+                                workspace_spec,
+                                language,
+                                &active_milestone,
+                                &current_checkpoint,
+                                &initial_check,
+                                search_filter,
+                                &shadow_git,
+                                &checker,
+                                search,
+                                llm,
+                                &mut state,
+                                progress,
+                            )
+                            .await
+                        {
+                            Ok(out) => out,
+                            Err(err) => {
+                                state.record_phase_failure(
+                                    Some(&active_milestone.id),
+                                    ExecutionPhase::Repair.as_str(),
+                                    err.to_string(),
+                                    None,
+                                    false,
+                                );
+                                let _ = save_workspace_state(project_dir, &state);
+                                return Err(err);
+                            }
+                        };
+                        final_passed = outcome.recovered;
+                        if let Some(ref check) = outcome.final_check {
+                            final_snapshot = check.snapshot_commit.clone();
+                        }
+                        if let Some(checkpoint) = &outcome.rolled_back_to {
+                            progress.emit(|| ExecutionEvent::RolledBack {
+                                milestone_id: active_milestone.id.clone(),
+                                checkpoint: checkpoint.clone(),
+                            });
+                        }
+                        repair_outcome = Some(outcome);
+                    }
+                }
+
+                // 5. Optional Judge runs ONLY after `checker/` passes and when enabled.
+                let mut judge_outcome = None;
+                if final_passed && self.config.judge.enabled {
+                    if let Some(passing_snap) = final_snapshot.as_deref() {
+                        let effective_judge = judge_llm.unwrap_or(llm);
+                        progress.phase(&active_milestone.id, "judge");
+                        let j_out = match judge
+                            .review_and_optionally_revise_observed(
+                                project_dir,
+                                workspace_spec,
+                                language,
+                                &active_milestone,
+                                &current_checkpoint,
+                                passing_snap,
+                                &shadow_git,
+                                &checker,
+                                search,
+                                llm,
+                                effective_judge,
+                                &mut state,
+                                progress,
+                            )
+                            .await
+                        {
+                            Ok(out) => out,
+                            Err(err) => {
+                                state.record_phase_failure(
+                                    Some(&active_milestone.id),
+                                    ExecutionPhase::Judge.as_str(),
+                                    err.to_string(),
+                                    None,
+                                    false,
+                                );
+                                let _ = save_workspace_state(project_dir, &state);
+                                return Err(err);
+                            }
+                        };
+                        if j_out.revision_passed_checker {
+                            if let Some(ref rev_check) = j_out.revised_check {
+                                if let Some(ref snap) = rev_check.snapshot_commit {
+                                    final_snapshot = Some(snap.clone());
+                                }
                             }
                         }
+                        progress.emit(|| ExecutionEvent::JudgeFinished {
+                            milestone_id: active_milestone.id.clone(),
+                            outcome: j_out.clone(),
+                        });
+                        judge_outcome = Some(j_out);
                     }
-                    judge_outcome = Some(j_out);
                 }
-            }
 
-            let pre_checkpoint = current_checkpoint.clone();
+                progress.check()?;
+                progress.emit(|| ExecutionEvent::MilestoneFinished {
+                    milestone_id: active_milestone.id.clone(),
+                    passed: final_passed,
+                    checkpoint: final_snapshot.clone(),
+                    patch: shadow_git
+                        .diff_patch_from(&current_checkpoint, 24_000)
+                        .ok()
+                        .filter(|patch| !patch.is_empty())
+                        .or(failed_patch),
+                });
+                Ok(MilestoneRunReport {
+                    milestone: active_milestone.clone(),
+                    pre_checkpoint: current_checkpoint.clone(),
+                    build_outcome,
+                    initial_check,
+                    repair_outcome,
+                    judge_outcome,
+                    final_passed,
+                    final_snapshot,
+                })
+            }
+            .await;
+
+            let run = match outcome {
+                Ok(run) => run,
+                Err(error) => {
+                    if let Some(starting_steps) = starting_steps {
+                        recover_interrupted_milestone(
+                            project_dir,
+                            &shadow_git,
+                            &current_checkpoint,
+                            &active_milestone.id,
+                            &mut state,
+                            starting_steps,
+                            &error,
+                            progress,
+                        )?;
+                    }
+                    return Err(error);
+                }
+            };
+            let final_passed = run.final_passed;
             if final_passed {
-                if let Some(ref snap) = final_snapshot {
+                if let Some(ref snap) = run.final_snapshot {
                     current_checkpoint = snap.clone();
                 }
-                for f in &active_milestone.target_files {
+                for f in &run.milestone.target_files {
                     if !verified_files_so_far.contains(f) {
                         verified_files_so_far.push(f.clone());
                     }
@@ -1592,17 +1789,7 @@ impl ExecutionRunner {
             } else {
                 all_passed = false;
             }
-
-            milestone_runs.push(MilestoneRunReport {
-                milestone: active_milestone,
-                pre_checkpoint,
-                build_outcome,
-                initial_check,
-                repair_outcome,
-                judge_outcome,
-                final_passed,
-                final_snapshot,
-            });
+            milestone_runs.push(run);
 
             if !final_passed && self.config.stop_on_milestone_failure {
                 break;
@@ -1617,6 +1804,66 @@ impl ExecutionRunner {
             all_passed,
             final_state: state,
         })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recover_interrupted_milestone(
+    project_dir: &Path,
+    shadow_git: &ShadowGit,
+    pre_checkpoint: &str,
+    milestone_id: &str,
+    state: &mut WorkspaceState,
+    completed_steps: Vec<String>,
+    error: &anyhow::Error,
+    progress: RunProgress<'_>,
+) -> Result<()> {
+    let cleanup = (|| {
+        if shadow_git.head_commit()?.as_deref() == Some(pre_checkpoint) && shadow_git.is_clean()? {
+            return Ok(None);
+        }
+        shadow_git.rollback(pre_checkpoint).map(Some)
+    })();
+    let phase = if error.is::<ExecutionCancelled>() {
+        "cancelled".to_owned()
+    } else {
+        state
+            .milestone(milestone_id)
+            .and_then(|milestone| milestone.last_failed_phase.clone())
+            .unwrap_or_else(|| "execution".to_owned())
+    };
+    state.completed_steps = completed_steps;
+    match cleanup {
+        Ok(checkpoint) => {
+            let rolled_back = checkpoint.is_some()
+                || state.milestone(milestone_id).is_some_and(|milestone| {
+                    milestone.status == crate::sisu_specs::MilestoneStatus::RolledBack
+                });
+            state.record_phase_failure(
+                Some(milestone_id),
+                &phase,
+                error.to_string(),
+                None,
+                rolled_back,
+            );
+            save_workspace_state(project_dir, state)
+                .context("could not save milestone state after stopping")?;
+            if let Some(checkpoint) = checkpoint {
+                progress.emit(|| ExecutionEvent::RolledBack {
+                    milestone_id: milestone_id.to_owned(),
+                    checkpoint,
+                });
+            }
+            Ok(())
+        }
+        Err(cleanup_error) => {
+            let message = format!(
+                "{error}; could not restore checkpoint {pre_checkpoint}: {cleanup_error}"
+            );
+            state.record_phase_failure(Some(milestone_id), &phase, &message, None, false);
+            save_workspace_state(project_dir, state).with_context(|| message.clone())?;
+            bail!("{message}");
+        }
     }
 }
 
@@ -1969,6 +2216,59 @@ mod tests {
             MilestoneStatus::Completed
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn observed_stop_restores_active_milestone_and_skips_next_verifier() {
+        let (base, project_dir, lang, shadow_git, search) = setup_python_test_workspace(
+            "observed-stop",
+            vec!["true".to_owned(), "false".to_owned()],
+        );
+        let baseline = shadow_git.head_commit().unwrap().unwrap();
+        let llm = ScriptedLlm::new(vec![
+            r#"{"milestones":[{"id":"m1","title":"Add bounds","description":"Validate bounds","target_files":["src/bounds.py"],"expected_symbols":["valid"],"shard_index_ids":[]}]}"#,
+            "<<<FILE: src/bounds.py>>>\ndef valid(start, end):\n    return start <= end\n<<<END_FILE>>>",
+        ]);
+        let cancel = AtomicBool::new(false);
+        let observed = std::cell::RefCell::new(Vec::new());
+        let observe = |event| {
+            if matches!(event, ExecutionEvent::VerifierFinished { .. }) {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+            observed.borrow_mut().push(event);
+        };
+        let error = ExecutionRunner::new(ExecutionConfig::default())
+            .run_observed(&project_dir, &lang, &search, &llm, None, &cancel, &observe)
+            .await
+            .unwrap_err();
+        assert!(error.is::<ExecutionCancelled>(), "{error:#}");
+        let events = observed.into_inner();
+        assert!(matches!(events.first(), Some(ExecutionEvent::PlanStarted)));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::VerifierFinished { .. }))
+                .count(),
+            1,
+        );
+        assert!(matches!(
+            events.last(),
+            Some(ExecutionEvent::RolledBack { checkpoint, .. }) if checkpoint == &baseline
+        ));
+        assert!(shadow_git.is_clean().unwrap());
+        assert!(!project_dir.join("src/bounds.py").exists());
+        assert_eq!(
+            shadow_git.head_commit().unwrap().as_deref(),
+            Some(baseline.as_str())
+        );
+        let state = load_workspace_state(&project_dir).unwrap();
+        assert!(state.current_milestone.is_none());
+        assert_eq!(
+            state.milestone("m1").unwrap().status,
+            MilestoneStatus::RolledBack
+        );
+        assert!(state.completed_steps.is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 

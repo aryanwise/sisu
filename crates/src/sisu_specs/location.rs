@@ -95,9 +95,7 @@ pub fn ensure_minimal_gitignore(project_dir: &Path) -> Result<PathBuf> {
 
     if !gitignore_path.exists() {
         let content = format!("{}\n", REQUIRED_GITIGNORE_ENTRIES.join("\n"));
-        std::fs::write(&gitignore_path, content).with_context(|| {
-            format!("failed to create {}", gitignore_path.display())
-        })?;
+        crate::atomic_file::write_atomic(&gitignore_path, content.as_bytes(), false)?;
         return Ok(gitignore_path);
     }
 
@@ -124,9 +122,7 @@ pub fn ensure_minimal_gitignore(project_dir: &Path) -> Result<PathBuf> {
         updated.push('\n');
     }
 
-    std::fs::write(&gitignore_path, updated).with_context(|| {
-        format!("failed to update {}", gitignore_path.display())
-    })?;
+    crate::atomic_file::write_atomic(&gitignore_path, updated.as_bytes(), false)?;
 
     Ok(gitignore_path)
 }

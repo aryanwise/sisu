@@ -413,8 +413,7 @@ pub fn write_workspace_spec_record(
     let spec_toml =
         toml::to_string_pretty(workspace_spec).context("failed to serialize .sisu/spec.toml")?;
     let spec_path = sisu_dir.join(SPEC_FILE_NAME);
-    std::fs::write(&spec_path, spec_toml)
-        .with_context(|| format!("failed to write {}", spec_path.display()))?;
+    crate::atomic_file::write_atomic(&spec_path, spec_toml.as_bytes(), false)?;
     Ok(spec_path)
 }
 
@@ -427,8 +426,7 @@ pub fn save_workspace_state(project_dir: &Path, state: &WorkspaceState) -> Resul
     let state_toml =
         toml::to_string_pretty(state).context("failed to serialize .sisu/state.toml")?;
     let state_path = sisu_dir.join(STATE_FILE_NAME);
-    std::fs::write(&state_path, state_toml)
-        .with_context(|| format!("failed to write {}", state_path.display()))?;
+    crate::atomic_file::write_atomic(&state_path, state_toml.as_bytes(), false)?;
     Ok(state_path)
 }
 

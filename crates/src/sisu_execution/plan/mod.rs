@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::sisu_execution::ast::{inspect_file_symbols, inspect_imported_symbols};
 use crate::sisu_execution::{
-    ExecutionLlm, ExecutionPhase, LlmRequestOptions, extract_json_block,
+    ExecutionLlm, ExecutionPhase, extract_json_block,
     format_raw_response_preview, is_path_locked, normalize_rel_path,
 };
 use crate::sisu_search::{PlanHit, SearchFilter, SisuSearchEngine};
@@ -191,6 +191,29 @@ impl PlanGenerator {
         llm: &dyn ExecutionLlm,
         state: &mut WorkspaceState,
     ) -> Result<MilestonePlan> {
+        self.generate_and_validate_observed(
+            project_dir,
+            workspace_spec,
+            search_filter,
+            search,
+            llm,
+            state,
+            super::RunProgress::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn generate_and_validate_observed(
+        &self,
+        project_dir: &Path,
+        workspace_spec: &WorkspaceSpec,
+        search_filter: &SearchFilter,
+        search: &SisuSearchEngine,
+        llm: &dyn ExecutionLlm,
+        state: &mut WorkspaceState,
+        progress: super::RunProgress<'_>,
+    ) -> Result<MilestonePlan> {
         let profile = ModelPromptProfile::from_workspace_spec(workspace_spec);
 
         // 1. Multi-clause Plan-mode retrieval: metadata only (`index_id`, `symbol`, `desc`, `helper`, NO `code`).
@@ -200,6 +223,7 @@ impl PlanGenerator {
             search,
             self.config.plan_top_k,
         )?;
+        progress.retrieval(None, None, &plan_log_ids);
 
         let base_prompt = build_plan_prompt(
             workspace_spec,
@@ -212,12 +236,14 @@ impl PlanGenerator {
         let mut last_error_msg = String::new();
 
         for attempt in 0..total_attempts {
-            let raw_response = match llm
-                .complete_with_options(&current_prompt, LlmRequestOptions::for_phase(ExecutionPhase::Plan))
+            progress.check()?;
+            let raw_response = match progress
+                .complete(llm, &current_prompt, ExecutionPhase::Plan)
                 .await
                 .context("LLM failed while generating milestone plan")
             {
                 Ok(resp) => resp,
+                Err(err) if err.is::<super::ExecutionCancelled>() => return Err(err),
                 Err(err) => {
                     state.record_phase_failure(
                         None,

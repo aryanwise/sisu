@@ -1,4 +1,5 @@
 [workspace]
 members = ["crates"]
 default-members = ["crates"]
+exclude = ["crates/src/sisu-ui"]
 resolver = "3"

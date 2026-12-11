@@ -278,7 +278,13 @@ impl ShadowGit {
 
         let mut patch = String::new();
         let tracked_diff = self.run_git_worktree(
-            &["diff", "--no-color", base_ref],
+            &[
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                base_ref,
+            ],
             &format!("generate unified diff against shadow.git ref '{base_ref}'"),
         )?;
         patch.push_str(&String::from_utf8_lossy(&tracked_diff.stdout));
@@ -293,7 +299,11 @@ impl ShadowGit {
             if rel.is_empty() || patch.len() >= max_bytes {
                 continue;
             }
-            if let Ok(content) = std::fs::read_to_string(self.project_dir.join(rel)) {
+            let path = self.project_dir.join(rel);
+            if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+                continue;
+            }
+            if let Ok(content) = std::fs::read_to_string(path) {
                 patch.push_str(&format!("\n--- /dev/null\n+++ b/{rel}\n"));
                 for line in content.lines() {
                     patch.push('+');
@@ -360,6 +370,32 @@ fn run_git(mut cmd: Command, context: &str) -> Result<Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_patch_does_not_read_an_untracked_symlink_target() {
+        let base = std::env::temp_dir().join(format!(
+            "sisu-shadow-symlink-preview-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let shadow = ShadowGit::new(&root);
+        let baseline = shadow.init_baseline().unwrap();
+        let outside = base.join("outside.txt");
+        std::fs::write(&outside, "outside file contents").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked.txt")).unwrap();
+        std::fs::write(root.join("inside.txt"), "inside file contents").unwrap();
+
+        assert!(
+            shadow.diff_summary_from(&baseline).unwrap().changed_files.contains(&"linked.txt".to_owned())
+        );
+        let patch = shadow.diff_patch_from(&baseline, 4096).unwrap();
+        assert!(patch.contains("inside file contents"));
+        assert!(!patch.contains("outside file contents"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn initializes_isolated_shadow_git_and_excludes_internal_dirs() {

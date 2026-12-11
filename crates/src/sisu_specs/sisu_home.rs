@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::sisu_specs::language_config::Language;
@@ -124,7 +124,7 @@ pub struct CredentialsStore {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub api_keys: BTreeMap<String, String>,
     /// Accepts flat top-level keys like `OPENAI_API_KEY = "..."` when hand-edited.
-    #[serde(flatten, skip_serializing)]
+    #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
 }
 
@@ -215,26 +215,33 @@ impl CredentialsStore {
             .ok_or_else(|| anyhow::anyhow!("API key for {provider} cannot be empty"))?;
         let cleaned_url = non_empty_trimmed(base_url.as_deref());
 
-        let key_name = provider.key_name().to_owned();
-        let entry = self.providers.entry(key_name.clone()).or_default();
-        entry.api_key = Some(cleaned_key);
-        if cleaned_url.is_some() {
-            entry.base_url = cleaned_url;
-        }
-
-        // Remove any legacy duplicate entries so the canonical table is the single source of truth.
-        self.api_keys.remove(&key_name);
-        self.api_keys.remove(provider.api_key_env());
+        let base_url = cleaned_url.or_else(|| self.base_url_for(provider));
+        self.remove_provider_key(provider);
+        self.providers.insert(
+            provider.key_name().to_owned(),
+            ProviderCredential {
+                api_key: Some(cleaned_key),
+                base_url,
+            },
+        );
         Ok(())
     }
 
     /// Remove any stored credential for `provider`. Returns `true` if a key was removed.
     #[allow(dead_code)]
     pub fn remove_provider_key(&mut self, provider: ApiProvider) -> bool {
-        let key_name = provider.key_name();
-        let mut removed = self.providers.remove(key_name).is_some();
-        removed |= self.api_keys.remove(key_name).is_some();
-        removed |= self.api_keys.remove(provider.api_key_env()).is_some();
+        let env_name = provider.api_key_env();
+        let mut removed = self.api_keys.remove(env_name).is_some();
+        removed |= self.extra.remove(env_name).is_some();
+        for name in [Some(provider.key_name()), provider.alternate_key_name()]
+            .into_iter()
+            .flatten()
+        {
+            removed |= self.providers.remove(name).is_some();
+            removed |= self.api_keys.remove(name).is_some();
+            removed |= self.extra.remove(name).is_some();
+            removed |= self.extra.remove(&format!("{name}_api_key")).is_some();
+        }
         removed
     }
 }
@@ -376,13 +383,11 @@ impl SisuHome {
 
         let credentials_path = self.credentials_path();
         let created_credentials = if !credentials_path.exists() {
-            std::fs::write(&credentials_path, CREDENTIALS_TEMPLATE).with_context(|| {
-                format!(
-                    "failed to create global credentials template {}",
-                    credentials_path.display()
-                )
-            })?;
-            set_private_file_permissions(&credentials_path)?;
+            crate::atomic_file::write_atomic(
+                &credentials_path,
+                CREDENTIALS_TEMPLATE.as_bytes(),
+                true,
+            )?;
             true
         } else {
             false
@@ -420,8 +425,7 @@ impl SisuHome {
         let path = self.config_path();
         let serialized = toml::to_string_pretty(config)
             .context("failed to serialize global Sisu config.toml")?;
-        std::fs::write(&path, serialized)
-            .with_context(|| format!("failed to write {}", path.display()))?;
+        crate::atomic_file::write_atomic(&path, serialized.as_bytes(), false)?;
         Ok(path)
     }
 
@@ -436,7 +440,7 @@ impl SisuHome {
         if raw.trim().is_empty() {
             return Ok(CredentialsStore::default());
         }
-        toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))
+        toml::from_str(&raw).map_err(|_| anyhow::anyhow!("failed to parse {}", path.display()))
     }
 
     /// Persist `store` to `<sisu_home>/credentials.toml` with owner-only (`0600`)
@@ -459,9 +463,7 @@ impl SisuHome {
         let content = format!(
             "# Global Sisu API credentials — NEVER copy or commit into project folders.\n\n{serialized}"
         );
-        std::fs::write(&path, content)
-            .with_context(|| format!("failed to write {}", path.display()))?;
-        set_private_file_permissions(&path)?;
+        crate::atomic_file::write_atomic(&path, content.as_bytes(), true)?;
         Ok(path)
     }
 
@@ -690,18 +692,6 @@ fn set_private_dir_permissions(path: &Path) -> Result<()> {
 
 #[cfg(not(unix))]
 fn set_private_dir_permissions(_path: &Path) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_private_file_permissions(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to set 0600 permissions on {}", path.display()))
-}
-
-#[cfg(not(unix))]
-fn set_private_file_permissions(_path: &Path) -> Result<()> {
     Ok(())
 }
 

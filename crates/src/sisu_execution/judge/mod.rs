@@ -7,7 +7,7 @@ use crate::sisu_execution::ast::check_syntax;
 use crate::sisu_execution::checker::{CheckReport, MilestoneChecker};
 use crate::sisu_execution::plan::PlannedMilestone;
 use crate::sisu_execution::{
-    ExecutionLlm, ExecutionPhase, LlmRequestOptions, RigLlmClient, apply_edits_safely,
+    ExecutionLlm, ExecutionPhase, RigLlmClient, apply_edits_safely,
     extract_json_block, format_raw_response_preview, parse_edit_batch_response,
 };
 use crate::sisu_search::SisuSearchEngine;
@@ -136,6 +136,42 @@ impl MilestoneJudge {
         judge_llm: &dyn ExecutionLlm,
         state: &mut WorkspaceState,
     ) -> Result<JudgeOutcome> {
+        self.review_and_optionally_revise_observed(
+            project_dir,
+            workspace_spec,
+            language,
+            milestone,
+            base_checkpoint,
+            passing_snapshot,
+            shadow_git,
+            checker,
+            search,
+            builder_llm,
+            judge_llm,
+            state,
+            super::RunProgress::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn review_and_optionally_revise_observed(
+        &self,
+        project_dir: &Path,
+        workspace_spec: &WorkspaceSpec,
+        language: &LanguageConfig,
+        milestone: &PlannedMilestone,
+        base_checkpoint: &str,
+        passing_snapshot: &str,
+        shadow_git: &ShadowGit,
+        checker: &MilestoneChecker,
+        search: &SisuSearchEngine,
+        builder_llm: &dyn ExecutionLlm,
+        judge_llm: &dyn ExecutionLlm,
+        state: &mut WorkspaceState,
+        progress: super::RunProgress<'_>,
+    ) -> Result<JudgeOutcome> {
+        progress.check()?;
         let max_bytes = if self.config.max_diff_bytes == 0 {
             8_000
         } else {
@@ -152,8 +188,8 @@ impl MilestoneJudge {
             &diff_patch,
             &target_contents,
         );
-        let raw_verdict = judge_llm
-            .complete_with_options(&judge_prompt, LlmRequestOptions::for_phase(ExecutionPhase::Judge))
+        let raw_verdict = progress
+            .complete(judge_llm, &judge_prompt, ExecutionPhase::Judge)
             .await
             .context("judge LLM failed while reviewing milestone")?;
         let initial_verdict = parse_judge_verdict(&raw_verdict)?;
@@ -170,17 +206,16 @@ impl MilestoneJudge {
         }
 
         // 2. Bounded revision pass (strictly at most 1 attempt).
+        progress.phase(&milestone.id, "judge_revision");
+        progress.check()?;
         let revision_prompt = build_revision_prompt(
             workspace_spec,
             milestone,
             &initial_verdict,
             &target_contents,
         );
-        let raw_revision = builder_llm
-            .complete_with_options(
-                &revision_prompt,
-                LlmRequestOptions::for_phase(ExecutionPhase::JudgeRevision),
-            )
+        let raw_revision = progress
+            .complete(builder_llm, &revision_prompt, ExecutionPhase::JudgeRevision)
             .await
             .context("builder LLM failed during bounded judge revision")?;
 
@@ -218,6 +253,7 @@ impl MilestoneJudge {
         } else {
             None
         };
+        progress.check()?;
         if apply_edits_safely(
             project_dir,
             &edits,
@@ -226,12 +262,18 @@ impl MilestoneJudge {
         )
         .is_err()
         {
+            let rolled_back_failed_revision = if progress.observed() && !shadow_git.is_clean()? {
+                shadow_git.rollback(passing_snapshot)?;
+                true
+            } else {
+                false
+            };
             return Ok(JudgeOutcome {
                 final_verdict: initial_verdict.clone(),
                 initial_verdict,
                 revision_attempted: true,
                 revision_passed_checker: false,
-                rolled_back_failed_revision: false,
+                rolled_back_failed_revision,
                 revised_check: None,
             });
         }
@@ -240,7 +282,7 @@ impl MilestoneJudge {
         // using a speculative state clone so a failed judge revision never mutates
         // the already-completed milestone status in `.sisu/state.toml`.
         let mut speculative_state = state.clone();
-        let revised_check = checker.verify_milestone(
+        let revised_check = checker.verify_milestone_observed(
             project_dir,
             workspace_spec,
             language,
@@ -251,6 +293,8 @@ impl MilestoneJudge {
             &[],
             &mut speculative_state,
             true,
+            progress,
+            None,
         )?;
 
         if !revised_check.passed {
@@ -269,6 +313,8 @@ impl MilestoneJudge {
         *state = speculative_state;
 
         // Re-judge once after verified revision (no further revisions allowed).
+        progress.phase(&milestone.id, "judge");
+        progress.check()?;
         let updated_diff = shadow_git.diff_patch_from(base_checkpoint, max_bytes)?;
         let updated_targets = read_target_files_for_review(project_dir, &milestone.target_files);
         let followup_prompt = build_judge_prompt(
@@ -278,16 +324,14 @@ impl MilestoneJudge {
             &updated_diff,
             &updated_targets,
         );
-        let final_verdict = match judge_llm
-            .complete_with_options(
-                &followup_prompt,
-                LlmRequestOptions::for_phase(ExecutionPhase::Judge),
-            )
+        let final_verdict = match progress
+            .complete(judge_llm, &followup_prompt, ExecutionPhase::Judge)
             .await
         {
             Ok(raw) => parse_judge_verdict(&raw).unwrap_or_else(|_| initial_verdict.clone()),
             Err(_) => initial_verdict.clone(),
         };
+        progress.check()?;
 
         Ok(JudgeOutcome {
             initial_verdict,

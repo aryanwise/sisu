@@ -371,7 +371,9 @@ fn load_existing_sisu_workspace(
         || overrides.verify_cmds.as_ref().is_some_and(|c| !c.is_empty());
     let sisu_dir = project_dir.join(workspace_state::SISU_DIR_NAME);
     let spec_path = if spec_changed {
-        let p = workspace_state::write_workspace_spec(&project_dir, &spec)?;
+        let mut workspace_spec = workspace_state::WorkspaceSpec::from_spec(&spec);
+        workspace_spec.locked_paths = saved_spec.locked_paths;
+        let p = workspace_state::write_workspace_spec_record(&project_dir, &workspace_spec)?;
         steps.push(format!(
             "Updated .sisu/spec.toml with CLI overrides (state.toml preserved) -> {}",
             p.display()

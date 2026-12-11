@@ -6,6 +6,7 @@ use crate::sisu_execution::ast::{
     InspectedSymbol, check_syntax, find_symbol_match, inspect_file_symbols,
 };
 use crate::sisu_execution::plan::PlannedMilestone;
+use crate::sisu_execution::{ExecutionEvent, RunProgress};
 use crate::sisu_search::SisuSearchEngine;
 use crate::sisu_specs::language_config::LanguageConfig;
 use crate::sisu_specs::shadow_git::ShadowGit;
@@ -142,6 +143,39 @@ impl MilestoneChecker {
         state: &mut WorkspaceState,
         commit_snapshot_on_pass: bool,
     ) -> Result<CheckReport> {
+        self.verify_milestone_observed(
+            project_dir,
+            workspace_spec,
+            language,
+            milestone,
+            base_checkpoint,
+            shadow_git,
+            search,
+            telemetry_log_ids,
+            state,
+            commit_snapshot_on_pass,
+            RunProgress::default(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn verify_milestone_observed(
+        &self,
+        project_dir: &Path,
+        workspace_spec: &WorkspaceSpec,
+        language: &LanguageConfig,
+        milestone: &PlannedMilestone,
+        base_checkpoint: &str,
+        shadow_git: &ShadowGit,
+        search: &SisuSearchEngine,
+        telemetry_log_ids: &[i64],
+        state: &mut WorkspaceState,
+        commit_snapshot_on_pass: bool,
+        progress: RunProgress<'_>,
+        attempt: Option<u32>,
+    ) -> Result<CheckReport> {
+        progress.check()?;
         let mut failures = Vec::new();
 
         // Gate 1: Non-empty diff against milestone n-1 checkpoint in `.sisu/shadow.git`.
@@ -230,7 +264,13 @@ impl MilestoneChecker {
         let mut stdout_parts = Vec::new();
 
         for cmd_str in workspace_spec.effective_verify_cmds() {
+            progress.check()?;
             let res = run_verify_command(project_dir, language, &cmd_str)?;
+            progress.emit(|| ExecutionEvent::VerifierFinished {
+                milestone_id: milestone.id.clone(),
+                attempt,
+                result: res.clone(),
+            });
             if !res.stderr.trim().is_empty() {
                 stderr_parts.push(res.stderr.clone());
             }
@@ -247,6 +287,7 @@ impl MilestoneChecker {
             }
             command_results.push(res);
         }
+        progress.check()?;
 
         // Append gate failure summaries into stderr when commands alone had empty stderr.
         for failure in &failures {

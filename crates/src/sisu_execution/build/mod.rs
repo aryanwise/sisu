@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use crate::sisu_execution::ast::summarize_workspace_symbols;
 use crate::sisu_execution::plan::PlannedMilestone;
 use crate::sisu_execution::{
-    ExecutionLlm, ExecutionPhase, FileEdit, LlmRequestOptions, apply_edits_safely,
+    ExecutionLlm, ExecutionPhase, FileEdit, RunProgress, apply_edits_safely,
     normalize_rel_path, parse_edit_batch_response,
 };
 use crate::sisu_search::{BuildSnippet, SisuSearchEngine};
@@ -97,6 +97,30 @@ impl BuildExecutor {
         search: &SisuSearchEngine,
         llm: &dyn ExecutionLlm,
     ) -> Result<BuildOutcome> {
+        self.execute_milestone_observed(
+            project_dir,
+            workspace_spec,
+            milestone,
+            verified_ctx,
+            search,
+            llm,
+            RunProgress::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn execute_milestone_observed(
+        &self,
+        project_dir: &Path,
+        workspace_spec: &WorkspaceSpec,
+        milestone: &PlannedMilestone,
+        verified_ctx: &VerifiedWorkspaceContext,
+        search: &SisuSearchEngine,
+        llm: &dyn ExecutionLlm,
+        progress: RunProgress<'_>,
+    ) -> Result<BuildOutcome> {
+        progress.check()?;
         // 1. Hydrate full code snippets + up to two 1-hop `related_ids` prerequisites
         //    via O(1) SQLite `build_fetch` (which also logs into `rerank_logs`).
         let mut fetched_snippets = Vec::new();
@@ -107,6 +131,8 @@ impl BuildExecutor {
                 fetched_snippets.push(fetched.snippet);
             }
         }
+        progress.retrieval(Some(&milestone.id), None, &build_log_ids);
+        progress.check()?;
 
         // 2. Read existing on-disk contents of `milestone.target_files` so edits are grounded.
         let existing_targets = read_existing_target_files(project_dir, &milestone.target_files);
@@ -119,8 +145,8 @@ impl BuildExecutor {
             &existing_targets,
             &fetched_snippets,
         );
-        let raw_response = llm
-            .complete_with_options(&prompt, LlmRequestOptions::for_phase(ExecutionPhase::Build))
+        let raw_response = progress
+            .complete(llm, &prompt, ExecutionPhase::Build)
             .await
             .with_context(|| format!("LLM failed during build of milestone '{}'", milestone.id))?;
 
@@ -138,6 +164,7 @@ impl BuildExecutor {
         } else {
             None
         };
+        progress.check()?;
         let applied_files = apply_edits_safely(
             project_dir,
             &edits,
