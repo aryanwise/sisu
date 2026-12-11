@@ -9,23 +9,29 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use sisu::scripted_llm::FileScriptedLlm;
 use sisu::sisu_execution::checker::{CheckReport, CommandCheckResult, MilestoneGateFailure};
 use sisu::sisu_execution::judge::{JudgeConfig, JudgeVerdict};
 use sisu::sisu_execution::plan::{PlanConfig, PlannedMilestone};
 use sisu::sisu_execution::repair::{RepairAttemptRecord, RepairConfig};
 use sisu::sisu_execution::{
-    ExecutionCancelled, ExecutionConfig, ExecutionEvent, ExecutionRunner, RigLlmClient,
+    ExecutionCancelled, ExecutionConfig, ExecutionEvent, ExecutionLlm, ExecutionRunner,
+    RigLlmClient,
 };
 use sisu::sisu_search::{
     RerankLogRecord, SearchDb, SisuSearchEngine, build_shard_archive_from_jsonl, load_jsonl_file,
 };
 use sisu::sisu_specs::language_config::detect_language;
-use sisu::sisu_specs::shards::{discover_available_shards, match_dependencies_to_shards};
+use sisu::sisu_specs::shards::{
+    discover_available_shards, ensure_detected_project_shards, ensure_project_shard,
+    match_dependencies_to_shards,
+};
 use sisu::sisu_specs::workspace_state::{has_sisu_spec, load_workspace_spec, load_workspace_state};
 use sisu::sisu_specs::{
-    ApiProvider, AvailableShard, DependencyShardStatus, ExecutionMode, Language, LoadOverrides,
-    ModelConfig, ModelSource, ProviderAuthStatus, ShadowGit, SisuHome, SisuSpec, WorkspaceSpec,
-    WorkspaceState, detect_dependencies,
+    ApiProvider, AvailableShard, DependencyShardStatus, ExecutionMode, FrameworkSpec, GlobalConfig,
+    Language, LanguageConfig, LoadOverrides, ModeConfig, ModelConfig, ModelSource, ProjectLocation,
+    ProviderAuthStatus, ShadowGit, SisuHome, SisuSpec, WorkspaceSpec, WorkspaceState,
+    detect_dependencies,
 };
 
 const HISTORY_LIMIT: usize = 50;
@@ -38,6 +44,10 @@ pub struct RunOptions {
     pub max_milestones: usize,
     pub max_retries: u32,
     pub judge: bool,
+    pub judge_prompt: Option<String>,
+    pub judge_model: Option<ModelConfig>,
+    pub scripted_llm: Option<PathBuf>,
+    pub scripted_judge_llm: Option<PathBuf>,
     pub allow_untargeted_edits: bool,
     pub continue_on_failure: bool,
 }
@@ -48,6 +58,10 @@ impl Default for RunOptions {
             max_milestones: PlanConfig::default().max_milestones,
             max_retries: RepairConfig::default().max_retries,
             judge: false,
+            judge_prompt: None,
+            judge_model: None,
+            scripted_llm: None,
+            scripted_judge_llm: None,
             allow_untargeted_edits: false,
             continue_on_failure: false,
         }
@@ -57,14 +71,37 @@ impl Default for RunOptions {
 pub struct RunRequest {
     pub root: PathBuf,
     pub prompt: String,
+    pub mode: ExecutionMode,
     pub model: Option<ModelConfig>,
     pub language: Option<Language>,
+    pub framework: Option<FrameworkSpec>,
     pub verify_cmds: Option<Vec<String>>,
+    pub shards_dir: Option<PathBuf>,
     pub options: RunOptions,
+}
+
+pub struct CreateRequest {
+    pub parent: PathBuf,
+    pub name: String,
+    pub language: Language,
+    pub model: Option<ModelConfig>,
+    pub framework: Option<FrameworkSpec>,
+    pub verify_cmds: Option<Vec<String>>,
+    pub shards_dir: Option<PathBuf>,
 }
 
 pub enum Request {
     Inspect(PathBuf),
+    Create(CreateRequest),
+    SetHome(Option<PathBuf>),
+    SaveDefaults {
+        model: Option<ModelConfig>,
+        language: Option<Language>,
+    },
+    SaveHomePaths {
+        install_dir: Option<PathBuf>,
+        shard_search_paths: Vec<PathBuf>,
+    },
     Run(RunRequest),
     Diff {
         root: PathBuf,
@@ -105,6 +142,14 @@ pub struct WorkspaceSnapshot {
     pub warnings: Vec<String>,
 }
 
+pub struct HomeSnapshot {
+    pub root: PathBuf,
+    pub config_path: PathBuf,
+    pub credentials_path: PathBuf,
+    pub shards_dir: PathBuf,
+    pub config: GlobalConfig,
+}
+
 pub enum RunStatus {
     Succeeded,
     Failed(String),
@@ -113,6 +158,8 @@ pub enum RunStatus {
 
 pub enum Event {
     Workspace(Box<WorkspaceSnapshot>),
+    Setup(Vec<String>),
+    Home(HomeSnapshot),
     Progress(Box<ExecutionEvent>),
     Telemetry(Vec<RerankLogRecord>),
     Finished(RunStatus),
@@ -203,18 +250,29 @@ fn worker_loop(incoming: Receiver<Work>, outgoing: Sender<Event>, active: Active
             return;
         }
     };
-    let home = match SisuHome::resolve() {
+    let default_home = match SisuHome::resolve() {
         Ok(home) => home,
         Err(_) => {
             let _ = outgoing.send(Event::Error("Could not locate the global Sisu home".into()));
             return;
         }
     };
+    let mut home = match default_home.load_desktop_home() {
+        Ok(Some(selected)) => selected,
+        Ok(None) => default_home.clone(),
+        Err(_) => {
+            let _ = outgoing.send(Event::Error(
+                "Could not load the saved desktop Sisu home; using the default home".into(),
+            ));
+            default_home.clone()
+        }
+    };
+    send_home(&outgoing, &home, &Redactor::new(&home, None));
     send_providers(&outgoing, &home);
 
     let mut selected_workspace = None;
     while let Ok(Work { request, cancel }) = incoming.recv() {
-        let redactor = Redactor::new(&home, &request);
+        let redactor = Redactor::new(&home, Some(&request));
         if let Request::Run(request) = request {
             let root = request.root.clone();
             let cancel = cancel.expect("run requests include a cancellation token");
@@ -237,6 +295,53 @@ fn worker_loop(incoming: Receiver<Work>, outgoing: Sender<Event>, active: Active
             Request::Inspect(root) => inspect_workspace(&root, &home, &redactor).map(|snapshot| {
                 selected_workspace = Some(snapshot.root.clone());
                 let _ = outgoing.send(Event::Workspace(Box::new(snapshot)));
+            }),
+            Request::Create(request) => {
+                create_workspace(request, &home, &redactor).map(|(snapshot, steps)| {
+                    let summary =
+                        redactor.text(format!("Created workspace at {}", snapshot.root.display()));
+                    selected_workspace = Some(snapshot.root.clone());
+                    let _ = outgoing.send(Event::Workspace(Box::new(snapshot)));
+                    let _ = outgoing.send(Event::Setup(steps));
+                    let _ = outgoing.send(Event::Message(summary));
+                })
+            }
+            Request::SetHome(path) => {
+                select_home(&default_home, path, selected_workspace.as_deref()).map(|selected| {
+                    home = selected;
+                    let redactor = Redactor::new(&home, None);
+                    send_home(&outgoing, &home, &redactor);
+                    send_providers(&outgoing, &home);
+                    if let Some(root) = &selected_workspace
+                        && let Ok(snapshot) = inspect_workspace(root, &home, &redactor)
+                    {
+                        let _ = outgoing.send(Event::Workspace(Box::new(snapshot)));
+                    }
+                    let _ = outgoing.send(Event::Message("Sisu home updated".into()));
+                })
+            }
+            Request::SaveDefaults { model, language } => {
+                save_defaults(&home, model, language, &redactor).map(|()| {
+                    send_home(&outgoing, &home, &redactor);
+                    let _ =
+                        outgoing.send(Event::Message("Saved defaults for new workspaces".into()));
+                })
+            }
+            Request::SaveHomePaths {
+                install_dir,
+                shard_search_paths,
+            } => update_home_config(&home, |config| {
+                config.install_dir = install_dir;
+                config.shard_search_paths = shard_search_paths;
+            })
+            .map(|()| {
+                send_home(&outgoing, &home, &redactor);
+                if let Some(root) = &selected_workspace
+                    && let Ok(snapshot) = inspect_workspace(root, &home, &redactor)
+                {
+                    let _ = outgoing.send(Event::Workspace(Box::new(snapshot)));
+                }
+                let _ = outgoing.send(Event::Message("Saved Sisu home paths".into()));
             }),
             Request::Diff { root, commit } => read_diff(&root, &commit).map(|patch| {
                 let _ = outgoing.send(Event::Diff {
@@ -270,6 +375,143 @@ fn worker_loop(incoming: Receiver<Work>, outgoing: Sender<Event>, active: Active
             let _ = outgoing.send(Event::Error(redactor.text(format!("{error:#}"))));
         }
     }
+}
+
+fn send_home(outgoing: &Sender<Event>, home: &SisuHome, redactor: &Redactor) {
+    let event = match home.load_global_config() {
+        Ok(mut config) => {
+            if let Some(source) = config.default_model_source.as_deref() {
+                let valid = ModelSource::from_spec_label(source)
+                    .is_ok_and(|source| redactor.check_endpoint(source_endpoint(&source)).is_ok());
+                if !valid {
+                    config.default_model_source = None;
+                }
+            }
+            redactor.optional(&mut config.default_model_source);
+            redactor.optional(&mut config.default_model_name);
+            Event::Home(HomeSnapshot {
+                root: home.root().to_path_buf(),
+                config_path: home.config_path(),
+                credentials_path: home.credentials_path(),
+                shards_dir: home.shards_dir(),
+                config,
+            })
+        }
+        Err(_) => Event::Error("Could not read the global Sisu configuration".into()),
+    };
+    let _ = outgoing.send(event);
+}
+
+fn select_home(
+    default_home: &SisuHome,
+    path: Option<PathBuf>,
+    workspace: Option<&Path>,
+) -> Result<SisuHome> {
+    let Some(path) = path else {
+        default_home.save_desktop_home(None)?;
+        return Ok(default_home.clone());
+    };
+    let home = SisuHome::from_dir(path)?;
+    if !home.root().is_absolute() {
+        bail!("Choose an absolute path for the Sisu home");
+    }
+    if let Some(workspace) = workspace {
+        check_home_location(&home, workspace)?;
+    }
+    home.ensure_initialized()
+        .context("Could not initialize the selected Sisu home")?;
+    let home = SisuHome::from_dir(home.root().canonicalize()?)?;
+    default_home.save_desktop_home(Some(&home))?;
+    Ok(home)
+}
+
+fn save_defaults(
+    home: &SisuHome,
+    model: Option<ModelConfig>,
+    language: Option<Language>,
+    redactor: &Redactor,
+) -> Result<()> {
+    if let Some(model) = &model {
+        redactor.check_endpoint(source_endpoint(&model.source))?;
+    }
+    update_home_config(home, |config| {
+        config.default_language = language;
+        config.default_model_source = model.as_ref().map(|model| model.source.spec_label());
+        config.default_model_name = model.map(|model| model.model_name);
+    })
+}
+
+fn update_home_config(home: &SisuHome, update: impl FnOnce(&mut GlobalConfig)) -> Result<()> {
+    home.ensure_initialized()
+        .map_err(|_| anyhow::anyhow!("Could not initialize the global Sisu home"))?;
+    let _guard = lock_file(&home.root().join("config.lock"))?;
+    let mut config = home.load_global_config()?;
+    update(&mut config);
+    home.save_global_config(&config)?;
+    Ok(())
+}
+
+fn source_endpoint(source: &ModelSource) -> Option<&str> {
+    match source {
+        ModelSource::Local { base_url, .. } | ModelSource::Api { base_url, .. } => {
+            base_url.as_deref()
+        }
+    }
+}
+
+fn check_home_location(home: &SisuHome, root: &Path) -> Result<()> {
+    let home_path = home
+        .root()
+        .canonicalize()
+        .unwrap_or_else(|_| home.root().to_owned());
+    if home_path.starts_with(root) {
+        bail!("Choose a Sisu home outside the workspace to keep credentials out of project files");
+    }
+    Ok(())
+}
+
+fn create_workspace(
+    request: CreateRequest,
+    home: &SisuHome,
+    redactor: &Redactor,
+) -> Result<(WorkspaceSnapshot, Vec<String>)> {
+    let parent = canonical_workspace(&request.parent)?;
+    let location = ProjectLocation::new(parent, request.name)?;
+    let root = location.project_path();
+    check_home_location(home, &root)?;
+    if let Some(model) = &request.model {
+        redactor.check_endpoint(source_endpoint(&model.source))?;
+    }
+    let mut language =
+        LanguageConfig::new(request.language).with_optional_framework(request.framework);
+    if let Some(commands) = request.verify_cmds {
+        language = language.with_verify_commands(commands);
+    }
+
+    fs::create_dir(&root).with_context(|| {
+        format!(
+            "Could not create a new workspace folder at {}",
+            root.display()
+        )
+    })?;
+    let dir = root.join(".sisu");
+    fs::create_dir(&dir).context("Could not create workspace state directory")?;
+    let _guard = lock_file(&dir.join("workspace.lock"))?;
+    let report = SisuSpec::initialize_workspace_without_goal(
+        &location,
+        &language,
+        request.model.as_ref(),
+        home,
+        request.shards_dir.as_deref(),
+    )
+    .with_context(|| format!("Could not finish workspace setup at {}", root.display()))?;
+    let snapshot = inspect_workspace(&root, home, redactor)?;
+    let steps = report
+        .executed_steps
+        .into_iter()
+        .map(|step| redactor.text(step))
+        .collect();
+    Ok((snapshot, steps))
 }
 
 fn send_providers(outgoing: &Sender<Event>, home: &SisuHome) {
@@ -319,13 +561,14 @@ async fn run(
         return Err(ExecutionCancelled.into());
     }
     let root = canonical_workspace(&request.root)?;
+    check_home_location(home, &root)?;
     let sisu_dir = root.join(".sisu");
     reject_symlink(&sisu_dir)?;
     fs::create_dir_all(&sisu_dir).context("Could not create workspace state directory")?;
     let _guard = lock_file(&sisu_dir.join("workspace.lock"))?;
     let shadow = ShadowGit::new(&root);
     reject_symlink(shadow.git_dir())?;
-    if shadow.exists() && !shadow_clean(&root, &shadow)? {
+    if request.mode == ExecutionMode::Build && shadow.exists() && !shadow_clean(&root, &shadow)? {
         bail!(
             "The workspace has changes outside its last Sisu snapshot. Preserve them before running again."
         );
@@ -334,39 +577,68 @@ async fn run(
         return Err(ExecutionCancelled.into());
     }
 
-    let model = request.model;
-    if let Some(model) = &model {
-        let endpoint = match &model.source {
-            ModelSource::Local { base_url, .. } | ModelSource::Api { base_url, .. } => base_url,
-        };
-        redactor.check_endpoint(endpoint.as_deref())?;
+    if let Some(model) = &request.model {
+        redactor.check_endpoint(source_endpoint(&model.source))?;
     }
-    let (temperature, max_tokens, num_ctx) = model.as_ref().map_or((None, None, None), |m| {
-        (m.temperature, m.max_tokens, m.num_ctx)
-    });
-    let loaded = SisuSpec::load_workspace_with_home(
-        &root,
-        LoadOverrides {
-            model,
-            language: request.language,
-            mode: Some(ExecutionMode::Build),
-            user_prompt: Some(request.prompt),
-            verify_cmds: request.verify_cmds,
-            temperature,
-            max_tokens,
-            num_ctx,
-            ..LoadOverrides::default()
-        },
-        home,
-    )?;
+    let options = request.options.clone();
+    let (spec, plan_spec) = if request.mode == ExecutionMode::Plan {
+        let (spec, record) = prepare_plan(&root, request, home, redactor)?;
+        (spec, Some(record))
+    } else {
+        let loaded = SisuSpec::load_workspace_with_home(
+            &root,
+            LoadOverrides {
+                model: request.model,
+                language: request.language,
+                framework: request.framework,
+                shards_dir: request.shards_dir,
+                mode: Some(ExecutionMode::Build),
+                user_prompt: Some(request.prompt),
+                verify_cmds: request.verify_cmds,
+                ..LoadOverrides::default()
+            },
+            home,
+        )?;
+        (loaded.spec, None)
+    };
     if cancel.load(Ordering::Acquire) {
         return Err(ExecutionCancelled.into());
     }
-    // Error chains during client construction can include the contents of invalid credential TOML.
-    let llm = RigLlmClient::from_spec(&loaded.spec, home)
-        .map_err(|error| anyhow::anyhow!(redactor.text(error.to_string())))?;
+    let llm: Box<dyn ExecutionLlm> = match options.scripted_llm.as_deref() {
+        Some(path) => Box::new(FileScriptedLlm::from_json_file(path)?),
+        None => {
+            redactor.check_endpoint(source_endpoint(&spec.model.source))?;
+            // Invalid credential TOML can appear in the client error chain.
+            Box::new(
+                RigLlmClient::from_spec(&spec, home)
+                    .map_err(|error| anyhow::anyhow!(redactor.text(error.to_string())))?,
+            )
+        }
+    };
+    for path in [sisu_dir.join("sisu.db"), sisu_dir.join("search_index")] {
+        reject_symlink(&path)?;
+    }
     let search = SisuSearchEngine::open_workspace(&root)?;
-    let options = request.options;
+    let (judge, judge_llm) = if plan_spec.is_some() || !options.judge {
+        (JudgeConfig::disabled(), None)
+    } else {
+        if let Some(model) = &options.judge_model {
+            redactor.check_endpoint(source_endpoint(&model.source))?;
+        }
+        let mut judge = match options.judge_model {
+            Some(model) => JudgeConfig::enabled_with_model(model, options.judge_prompt),
+            None => JudgeConfig::enabled_reusing_primary(options.judge_prompt),
+        };
+        judge.enforce_target_files = !options.allow_untargeted_edits;
+        let llm: Option<Box<dyn ExecutionLlm>> = match options.scripted_judge_llm.as_deref() {
+            Some(path) => Some(Box::new(FileScriptedLlm::from_json_file(path)?)),
+            None => judge
+                .build_separate_client(home)
+                .map_err(|error| anyhow::anyhow!(redactor.text(error.to_string())))?
+                .map(|client| Box::new(client) as Box<dyn ExecutionLlm>),
+        };
+        (judge, llm)
+    };
     let runner = ExecutionRunner::new(ExecutionConfig {
         plan: PlanConfig {
             max_milestones: options.max_milestones,
@@ -376,11 +648,7 @@ async fn run(
             max_retries: options.max_retries,
             ..RepairConfig::default()
         },
-        judge: if options.judge {
-            JudgeConfig::enabled_reusing_primary(None)
-        } else {
-            JudgeConfig::disabled()
-        },
+        judge,
         enforce_target_files: !options.allow_untargeted_edits,
         stop_on_milestone_failure: !options.continue_on_failure,
     });
@@ -396,18 +664,101 @@ async fn run(
         }
         let _ = outgoing.send(Event::Progress(Box::new(redactor.event(event))));
     };
-    let report = runner
-        .run_observed(
-            &root,
-            &loaded.spec.language,
-            &search,
-            &llm,
-            None,
-            cancel,
-            &observe,
-        )
-        .await?;
-    Ok(report.all_passed)
+    if let Some(plan_spec) = plan_spec {
+        runner
+            .plan_observed(&root, &plan_spec, &search, llm.as_ref(), cancel, &observe)
+            .await?;
+        Ok(true)
+    } else {
+        let report = runner
+            .run_observed(
+                &root,
+                &spec.language,
+                &search,
+                llm.as_ref(),
+                judge_llm.as_deref(),
+                cancel,
+                &observe,
+            )
+            .await?;
+        Ok(report.all_passed)
+    }
+}
+
+fn prepare_plan(
+    root: &Path,
+    request: RunRequest,
+    home: &SisuHome,
+    redactor: &Redactor,
+) -> Result<(SisuSpec, WorkspaceSpec)> {
+    let saved = has_sisu_spec(root)
+        .then(|| load_workspace_spec(root))
+        .transpose()?;
+    let language = request
+        .language
+        .or_else(|| saved.as_ref().map(|record| record.language))
+        .or_else(|| detect_language(root))
+        .context("Select a language in Settings before planning this workspace")?;
+    let framework = match request.framework {
+        Some(framework) => Some(framework),
+        None => saved
+            .as_ref()
+            .map(WorkspaceSpec::framework_spec)
+            .transpose()?
+            .flatten(),
+    };
+    let mut language = LanguageConfig::new(language).with_optional_framework(framework);
+    if let Some(commands) = request
+        .verify_cmds
+        .or_else(|| saved.as_ref().map(WorkspaceSpec::effective_verify_cmds))
+    {
+        language = language.with_verify_commands(commands);
+    }
+    let model = match request.model {
+        Some(model) => model,
+        None => {
+            let saved = saved
+                .as_ref()
+                .filter(|record| !record.model_name.is_empty() && !record.model_source.is_empty())
+                .context("Choose a provider and model before planning")?;
+            ModelConfig::new(
+                ModelSource::from_spec_label(&saved.model_source)?,
+                &saved.model_name,
+            )?
+        }
+    };
+    redactor.check_endpoint(source_endpoint(&model.source))?;
+    let spec = SisuSpec::new(
+        ProjectLocation::from_existing_dir(root)?,
+        model,
+        language,
+        ModeConfig::new(ExecutionMode::Plan, request.prompt)?,
+    );
+    let mut record = WorkspaceSpec::from_spec(&spec);
+    if let Some(saved) = saved {
+        record.locked_paths = saved.locked_paths;
+    }
+    // Prepare search metadata only. Plan does not run workspace installers or write project files.
+    reject_symlink(&root.join(".sisu/shards"))?;
+    let dirs = home.shard_search_dirs(request.shards_dir.as_deref());
+    if let Some(framework) = spec.language.framework.as_ref() {
+        ensure_project_shard(root, record.language, Some(framework), &dirs)?;
+    } else {
+        let (matches, _) = ensure_detected_project_shards(
+            root,
+            record.language,
+            &spec.language.detect_dependencies(root),
+            &dirs,
+        )?;
+        record.active_shard_ids = matches
+            .iter()
+            .filter_map(|status| status.outcome.matched_shard_id())
+            .map(str::to_owned)
+            .collect();
+        record.active_shard_ids.sort();
+        record.active_shard_ids.dedup();
+    }
+    Ok((spec, record))
 }
 
 fn canonical_workspace(path: &Path) -> Result<PathBuf> {
@@ -694,7 +1045,7 @@ struct Redactor {
 }
 
 impl Redactor {
-    fn new(home: &SisuHome, request: &Request) -> Self {
+    fn new(home: &SisuHome, request: Option<&Request>) -> Self {
         let store = home.load_credentials().ok();
         let mut keys = Vec::new();
         for provider in ApiProvider::ALL {
@@ -703,18 +1054,25 @@ impl Redactor {
         }
         keys.extend(std::env::var("OLLAMA_API_KEY").ok());
         keys.extend(std::env::var("LLAMACPP_API_KEY").ok());
-        match request {
-            Request::SaveCredential { key, .. } => keys.push(key.clone()),
-            Request::Run(RunRequest {
-                model: Some(model), ..
-            }) => {
-                if let ModelSource::Api {
-                    api_key: Some(key), ..
-                } = &model.source
-                {
-                    keys.push(key.clone());
-                }
+        let mut add_model_key = |model: Option<&ModelConfig>| {
+            if let Some(ModelSource::Api {
+                api_key: Some(key), ..
+            }) = model.map(|model| &model.source)
+            {
+                keys.push(key.clone());
             }
+        };
+        match request {
+            Some(Request::Run(request)) => {
+                add_model_key(request.model.as_ref());
+                add_model_key(request.options.judge_model.as_ref());
+            }
+            Some(
+                Request::Create(CreateRequest { model, .. }) | Request::SaveDefaults { model, .. },
+            ) => {
+                add_model_key(model.as_ref());
+            }
+            Some(Request::SaveCredential { key, .. }) => keys.push(key.clone()),
             _ => {}
         }
         for key in &mut keys {

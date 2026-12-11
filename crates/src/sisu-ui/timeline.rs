@@ -9,7 +9,7 @@ use sisu::sisu_execution::{
     repair::RepairAttemptRecord,
 };
 use sisu::sisu_search::RerankLogRecord;
-use sisu::sisu_specs::{MilestoneStatus, WorkspaceState};
+use sisu::sisu_specs::{ExecutionMode, MilestoneStatus, WorkspaceState};
 
 use crate::SisuApp;
 use crate::view::{ACCENT, BORDER, DIM, ERROR, FOREGROUND, SUCCESS, SURFACE, button};
@@ -23,6 +23,7 @@ pub(crate) struct RunTimeline {
 
 struct RunEntry {
     prompt: String,
+    mode: ExecutionMode,
     planning: bool,
     replans: usize,
     retrieval: Vec<i64>,
@@ -71,9 +72,10 @@ impl RunEntry {
 }
 
 impl RunTimeline {
-    pub(crate) fn start(&mut self, prompt: String) {
+    pub(crate) fn start(&mut self, prompt: String, mode: ExecutionMode) {
         self.runs.push(RunEntry {
             prompt,
+            mode,
             planning: false,
             replans: 0,
             retrieval: Vec::new(),
@@ -111,7 +113,13 @@ impl RunTimeline {
                 run.milestones = plan
                     .milestones
                     .into_iter()
-                    .map(MilestoneEntry::new)
+                    .map(|milestone| {
+                        let mut row = MilestoneEntry::new(milestone);
+                        if run.mode == ExecutionMode::Plan {
+                            row.status = "Planned".into();
+                        }
+                        row
+                    })
                     .collect();
                 run.retrieval.extend(plan.plan_log_ids);
             }
@@ -255,7 +263,7 @@ impl RunTimeline {
                         .child(if attached {
                             "Describe a change to start a run."
                         } else {
-                            "Open a workspace to start a run."
+                            "Open or create a workspace to get started."
                         })
                         .into_any_element(),
                 ],
@@ -311,7 +319,10 @@ impl RunTimeline {
                 }
                 if let Some(status) = &run.status {
                     let (color, message) = match status {
-                        RunStatus::Succeeded => (SUCCESS, "Run completed".into()),
+                        RunStatus::Succeeded if run.mode == ExecutionMode::Plan => {
+                            (SUCCESS, "Plan completed · source files unchanged".into())
+                        }
+                        RunStatus::Succeeded => (SUCCESS, "Build completed".into()),
                         RunStatus::Cancelled => (DIM, "Stopped".into()),
                         RunStatus::Failed(message) => (ERROR, format!("Run failed · {message}")),
                     };
@@ -331,7 +342,7 @@ impl RunTimeline {
         font: &SharedString,
     ) -> AnyElement {
         let key = format!("{run}-{}", row.plan.id);
-        let open = self.is_open(&key, row.failed);
+        let open = self.is_open(&key, row.failed || row.status == "Planned");
         let status_color = if row.failed {
             ERROR
         } else if row.status == "Passed" {

@@ -1,5 +1,9 @@
+use std::path::Path;
+
 use gpui::{Context, Div, Entity, SharedString, Stateful, Styled, div, prelude::*, px, rgb, rgba};
-use sisu::sisu_specs::{ApiProvider, CredentialSource, Language, LocalProvider};
+use sisu::sisu_specs::{
+    ApiProvider, CredentialSource, ExecutionMode, Language, LocalProvider, ModelSource,
+};
 
 use crate::input::TextInput;
 use crate::timeline::{code_block, retrieval_view, short_id};
@@ -15,6 +19,7 @@ pub(crate) const SUCCESS: u32 = 0xB1D0BD;
 pub(crate) const ERROR: u32 = 0xF1AFA1;
 const DRAWER: u32 = 0x303031;
 const ACCENT_TEXT: u32 = 0x1D1714;
+const PROJECT_LANGUAGES: [Language; 3] = [Language::Rust, Language::Python, Language::TypeScript];
 
 pub(crate) fn button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
     button_frame(id, label)
@@ -23,6 +28,7 @@ pub(crate) fn button(id: impl Into<SharedString>, label: impl Into<SharedString>
 }
 
 fn button_frame(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
+    let label = label.into();
     div()
         .id(id.into())
         .flex()
@@ -37,7 +43,9 @@ fn button_frame(id: impl Into<SharedString>, label: impl Into<SharedString>) -> 
         .cursor_pointer()
         .focusable()
         .tab_index(0)
-        .child(label.into())
+        .role(gpui::Role::Button)
+        .when(!label.is_empty(), |button| button.aria_label(label.clone()))
+        .child(label)
 }
 
 fn primary(id: &'static str, label: &'static str) -> Stateful<Div> {
@@ -124,6 +132,9 @@ impl SisuApp {
                             .flex()
                             .flex_col()
                             .gap_7()
+                            .when(!self.setup_steps.is_empty(), |body| {
+                                body.child(self.setup_details(cx))
+                            })
                             .children(self.timeline.render(
                                 cx,
                                 state,
@@ -138,6 +149,37 @@ impl SisuApp {
             window = window.child(self.drawer(panel, cx));
         }
         window
+    }
+
+    fn setup_details(&self, cx: &Context<Self>) -> Div {
+        let label = if self.setup_open {
+            "▾ Setup details"
+        } else {
+            "▸ Setup details"
+        };
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_1()
+            .child(
+                button("setup-details", label)
+                    .aria_label("Setup details")
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.setup_open = !app.setup_open;
+                        cx.notify();
+                    })),
+            )
+            .when(self.setup_open, |details| {
+                details.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .pl_3()
+                        .children(self.setup_steps.iter().cloned().map(hint)),
+                )
+            })
     }
 
     fn top_bar(&self, cx: &Context<Self>) -> Div {
@@ -158,10 +200,16 @@ impl SisuApp {
             .max_w(px(210.))
             .truncate()
             .child(hint("⌄"));
+        let mut create = button("new-workspace", "New workspace")
+            .when(self.panel == Some(Panel::Create), selected);
         if self.busy || self.activity != Activity::Idle {
             workspace = workspace.opacity(0.55);
+            create = create.opacity(0.55);
         } else {
             workspace = workspace.on_click(cx.listener(|app, _, _, cx| app.pick(true, cx)));
+            create = create.on_click(
+                cx.listener(|app, _, window, cx| app.toggle_panel(Panel::Create, window, cx)),
+            );
         }
         div()
             .h(px(48.))
@@ -176,6 +224,7 @@ impl SisuApp {
             .child(label("sisu").text_xs().px_1())
             .child(div().w_px().h_4().mx_1().bg(rgb(BORDER)))
             .child(workspace)
+            .child(create)
             .child(div().flex_1())
             .child(
                 button("history", "History")
@@ -194,6 +243,9 @@ impl SisuApp {
     }
 
     fn composer(&self, cx: &Context<Self>) -> Div {
+        let plan_only = self.mode == ExecutionMode::Plan;
+        let run_label = if plan_only { "Run plan" } else { "Run" };
+        let idle = self.activity == Activity::Idle && !self.busy;
         let action = match self.activity {
             Activity::Running => {
                 primary("stop", "Stop").on_click(cx.listener(|app, _, _, cx| app.stop(cx)))
@@ -201,11 +253,29 @@ impl SisuApp {
             Activity::Stopping => button("stopping", "Stopping…")
                 .text_color(rgb(DIM))
                 .cursor_default(),
-            Activity::Idle if self.busy => primary("run-busy", "Run").opacity(0.5).cursor_default(),
+            Activity::Idle if self.busy => {
+                primary("run-busy", run_label).opacity(0.5).cursor_default()
+            }
             Activity::Idle => {
-                primary("run", "Run").on_click(cx.listener(|app, _, _, cx| app.run(cx)))
+                primary("run", run_label).on_click(cx.listener(|app, _, _, cx| app.run(cx)))
             }
         };
+        let mode_picker = div().flex().gap_1().flex_shrink_0().children(
+            [
+                (ExecutionMode::Plan, "Plan"),
+                (ExecutionMode::Build, "Build"),
+            ]
+            .into_iter()
+            .map(|(mode, name)| {
+                let control =
+                    button(format!("mode-{name}"), name).when(self.mode == mode, selected);
+                if idle {
+                    control.on_click(cx.listener(move |app, _, _, cx| app.select_mode(mode, cx)))
+                } else {
+                    control.opacity(0.55)
+                }
+            }),
+        );
         let mut inner = div()
             .w_full()
             .max_w(px(808.))
@@ -223,31 +293,36 @@ impl SisuApp {
                     .child(notice.clone()),
             );
         }
-        inner = inner.child(self.prompt.clone()).child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(hint("Verify").flex_shrink_0())
-                .child(
-                    hint(self.verifier_preview(cx))
-                        .font_family(self.code_font.clone())
-                        .flex_1()
-                        .min_w_0()
-                        .line_clamp(1),
-                )
-                .child(action),
-        );
+        let footer = div().flex().items_center().gap_2().child(mode_picker);
+        let footer = if plan_only {
+            footer.child(
+                hint("Preview milestones and retrieval")
+                    .flex_1()
+                    .min_w_0()
+                    .line_clamp(1),
+            )
+        } else {
+            footer.child(hint("Verify").flex_shrink_0()).child(
+                hint(self.verifier_preview(cx))
+                    .font_family(self.code_font.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .line_clamp(1),
+            )
+        };
+        inner = inner.child(self.prompt.clone()).child(footer.child(action));
         div().border_t_1().border_color(rgb(BORDER)).child(inner)
     }
 
     fn drawer(&self, panel: Panel, cx: &Context<Self>) -> Div {
         let title = match panel {
+            Panel::Create => "New workspace",
             Panel::History => "History",
             Panel::Settings => "Settings",
         };
         let mut body = div()
             .id(match panel {
+                Panel::Create => "create-scroll",
                 Panel::History => "history-scroll",
                 Panel::Settings => "settings-scroll",
             })
@@ -266,6 +341,7 @@ impl SisuApp {
             );
         }
         body = body.child(match panel {
+            Panel::Create => self.create_body(cx),
             Panel::Settings => self.settings_body(cx),
             Panel::History => self.history_body(cx),
         });
@@ -319,6 +395,75 @@ impl SisuApp {
             )
     }
 
+    fn create_body(&self, cx: &Context<Self>) -> Div {
+        let creation = &self.workspace_creation;
+        let idle = self.activity == Activity::Idle && !self.busy;
+        let choose_parent = button("choose-workspace-parent", "Choose folder");
+        let choose_parent = if idle {
+            choose_parent.on_click(cx.listener(|app, _, _, cx| app.pick_workspace_parent(cx)))
+        } else {
+            choose_parent.opacity(0.55)
+        };
+        let create = primary("create-workspace", "Create workspace");
+        let create = if idle {
+            create.on_click(cx.listener(|app, _, _, cx| app.create_workspace(cx)))
+        } else {
+            primary("creating-workspace", "Creating…").opacity(0.55)
+        };
+        let mut parent = div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_1()
+            .child(hint("Parent folder"))
+            .child(choose_parent);
+        if let Some(path) = &creation.parent {
+            parent = parent.child(hint(path.display().to_string()).line_clamp(2));
+        }
+        let languages =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(PROJECT_LANGUAGES.into_iter().map(|language| {
+                    let control =
+                        button(format!("create-language-{language}"), language.to_string())
+                            .when(creation.language == language, selected);
+                    if idle {
+                        control.on_click(cx.listener(move |app, _, _, cx| {
+                            app.workspace_creation.language = language;
+                            cx.notify();
+                        }))
+                    } else {
+                        control.opacity(0.55)
+                    }
+                }));
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .py_4()
+            .child(field("Project name", &creation.name))
+            .child(parent)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(hint("Language"))
+                    .child(languages),
+            )
+            .child(field("Framework (optional)", &creation.framework))
+            .child(field(
+                "Verification commands (optional)",
+                &creation.verifiers,
+            ))
+            .child(hint(
+                "Sets up the language environment, .sisu state, and a shadow Git baseline.",
+            ))
+            .child(div().flex().justify_end().child(create))
+    }
+
     fn provider_group(
         &self,
         cx: &Context<Self>,
@@ -341,6 +486,106 @@ impl SisuApp {
             .gap_1()
             .child(hint(group))
             .child(controls)
+    }
+
+    fn home_settings(&self, cx: &Context<Self>) -> Div {
+        let idle = self.activity == Activity::Idle && !self.busy;
+        let choose = button("choose-sisu-home", "Choose folder");
+        let reset = button("reset-sisu-home", "Use default home");
+        let (choose, reset) = if idle {
+            (
+                choose.on_click(cx.listener(|app, _, _, cx| app.pick_home(cx))),
+                reset.on_click(cx.listener(|app, _, _, cx| app.reset_home(cx))),
+            )
+        } else {
+            (choose.opacity(0.55), reset.opacity(0.55))
+        };
+        let mut section = section().child(label("Sisu home"));
+        if let Some(home) = &self.home {
+            section = section.child(hint(home.root.display().to_string()).line_clamp(2));
+        }
+        section = section.child(div().flex().flex_wrap().gap_1().child(choose).child(reset));
+        let Some(home) = &self.home else {
+            return section;
+        };
+        let relative_path = |path: &Path| {
+            path.strip_prefix(&home.root)
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        };
+
+        section = section.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    hint(format!(
+                        "Preferences · {}",
+                        relative_path(&home.config_path)
+                    ))
+                    .line_clamp(2),
+                )
+                .child(
+                    hint(format!(
+                        "Credentials · {}",
+                        relative_path(&home.credentials_path)
+                    ))
+                    .line_clamp(2),
+                )
+                .child(hint(format!("Shards · {}", relative_path(&home.shards_dir))).line_clamp(2)),
+        );
+        if let Some(name) = home.config.default_model_name.as_deref() {
+            let source = home
+                .config
+                .default_model_source
+                .as_deref()
+                .and_then(|label| ModelSource::from_spec_label(label).ok());
+            let description = match source {
+                Some(ModelSource::Local { provider, .. }) => format!("{name} · Local / {provider}"),
+                Some(ModelSource::Api { provider, .. }) => format!("{name} · API / {provider}"),
+                None => name.to_owned(),
+            };
+            section = section.child(hint(format!("Preferred model · {description}")));
+        }
+        if let Some(language) = home.config.default_language {
+            section = section.child(hint(format!("Preferred language · {language}")));
+        }
+
+        let save = button("save-home-defaults", "Save current model and language");
+        let save = if idle {
+            save.on_click(cx.listener(|app, _, _, cx| app.save_defaults(false, cx)))
+        } else {
+            save.opacity(0.55)
+        };
+        let mut defaults = div().flex().flex_wrap().gap_1().child(save);
+        if home.config.default_model_name.is_some()
+            || home.config.default_model_source.is_some()
+            || home.config.default_language.is_some()
+        {
+            let clear = button("clear-home-defaults", "Clear defaults");
+            let clear = if idle {
+                clear.on_click(cx.listener(|app, _, _, cx| app.save_defaults(true, cx)))
+            } else {
+                clear.opacity(0.55)
+            };
+            defaults = defaults.child(clear);
+        }
+        let save_paths = button("save-home-paths", "Save home paths");
+        let save_paths = if idle {
+            save_paths.on_click(cx.listener(|app, _, _, cx| app.save_home_paths(cx)))
+        } else {
+            save_paths.opacity(0.55)
+        };
+        section
+            .child(defaults)
+            .child(field(
+                "Installation folder (optional)",
+                &self.home_install_dir,
+            ))
+            .child(field("Shard search folders", &self.home_shard_paths))
+            .child(div().flex().child(save_paths))
     }
 
     fn settings_body(&self, cx: &Context<Self>) -> Div {
@@ -426,7 +671,24 @@ impl SisuApp {
                     app.settings.options.judge = !app.settings.options.judge;
                     cx.notify();
                 })),
-            )
+            );
+        if self.settings.options.judge {
+            limits = limits
+                .child(field(
+                    "Judge guidance (optional)",
+                    &self.settings.judge_prompt,
+                ))
+                .child(hint(
+                    "The Judge uses the run model unless you enter a separate source and model.",
+                ))
+                .child(field("Judge source", &self.settings.judge_source))
+                .child(field("Judge model", &self.settings.judge_model))
+                .child(field(
+                    "Judge endpoint (optional)",
+                    &self.settings.judge_endpoint,
+                ));
+        }
+        limits = limits
             .child(
                 toggle(
                     "continue",
@@ -452,36 +714,52 @@ impl SisuApp {
                 })),
             );
 
-        let languages = [
-            (None, "Auto"),
-            (Some(Language::Python), "Python"),
-            (Some(Language::TypeScript), "TypeScript"),
-            (Some(Language::Rust), "Rust"),
-        ];
-        let verification = section()
-            .child(label("Verification"))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(languages.into_iter().map(|(language, name)| {
+        let languages = std::iter::once((None, "Auto".to_owned())).chain(
+            PROJECT_LANGUAGES
+                .into_iter()
+                .map(|language| (Some(language), language.to_string())),
+        );
+        let verification =
+            section()
+                .child(label("Verification"))
+                .child(div().flex().flex_wrap().gap_1().children(languages.map(
+                    |(language, name)| {
                         button(format!("language-{name}"), name)
                             .when(self.settings.language == language, selected)
                             .on_click(cx.listener(move |app, _, _, cx| {
                                 app.settings.language = language;
                                 cx.notify();
                             }))
-                    })),
-            )
-            .child(field("Commands · one per line", &self.settings.verifiers));
+                    },
+                )))
+                .child(field("Commands · one per line", &self.settings.verifiers));
         div()
             .flex()
             .flex_col()
             .child(model)
+            .child(self.home_settings(cx))
             .child(verification)
             .child(limits)
             .child(self.shards(cx))
+            .child(self.testing_settings())
+    }
+
+    fn testing_settings(&self) -> Div {
+        section()
+            .child(label("Testing"))
+            .child(hint(
+                "Use JSON arrays of reply strings to test runs. Each model call takes the next reply.",
+            ))
+            .child(field(
+                "Scripted model replies (optional)",
+                &self.settings.scripted_llm,
+            ))
+            .when(self.settings.options.judge, |section| {
+                section.child(field(
+                    "Scripted Judge replies (optional)",
+                    &self.settings.scripted_judge_llm,
+                ))
+            })
     }
 
     fn shards(&self, cx: &Context<Self>) -> Div {
@@ -491,14 +769,24 @@ impl SisuApp {
         } else {
             pack = pack.opacity(0.5);
         }
-        let mut shards = section().child(
-            div()
-                .flex()
-                .justify_between()
-                .items_center()
-                .child(label("Shards"))
-                .child(pack),
-        );
+        let mut shards = section()
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(label("Shards"))
+                    .child(pack),
+            )
+            .child(field(
+                "Archive output (optional)",
+                &self.settings.shard_output,
+            ))
+            .child(field("Framework (optional)", &self.settings.framework))
+            .child(field(
+                "Additional shard folder (optional)",
+                &self.settings.extra_shards_dir,
+            ));
         if let Some(workspace) = &self.workspace {
             for id in &workspace.active_shards {
                 let available = workspace.shards.iter().any(|shard| &shard.shard_id == id);

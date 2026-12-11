@@ -18,18 +18,21 @@ use gpui::{
 };
 use sisu::sisu_search::RerankLogRecord;
 use sisu::sisu_specs::{
-    ApiProvider, Language, LanguageConfig, LocalProvider, ModelConfig, ModelSource,
-    ProviderAuthStatus,
+    ApiProvider, ExecutionMode, FrameworkSpec, GlobalConfig, Language, LanguageConfig,
+    LocalProvider, ModelConfig, ModelSource, ProviderAuthStatus,
 };
 
 use crate::input::TextInput;
 use crate::timeline::RunTimeline;
-use crate::worker::{Event, Request, RunOptions, RunRequest, Worker, WorkspaceSnapshot};
+use crate::worker::{
+    CreateRequest, Event, HomeSnapshot, Request, RunOptions, RunRequest, Worker, WorkspaceSnapshot,
+};
 
 actions!(sisu_ui, [RunPrompt, ClosePanel, FocusNext, FocusPrevious]);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
+    Create,
     History,
     Settings,
 }
@@ -56,6 +59,22 @@ enum Activity {
     Stopping,
 }
 
+#[derive(Clone, Copy)]
+enum PathChoice {
+    Workspace,
+    WorkspaceParent,
+    SisuHome,
+    ShardPack,
+}
+
+struct WorkspaceCreation {
+    name: Entity<TextInput>,
+    parent: Option<PathBuf>,
+    language: Language,
+    framework: Entity<TextInput>,
+    verifiers: Entity<TextInput>,
+}
+
 struct Settings {
     provider: Option<Provider>,
     language: Option<Language>,
@@ -68,6 +87,15 @@ struct Settings {
     num_ctx: Entity<TextInput>,
     max_milestones: Entity<TextInput>,
     max_retries: Entity<TextInput>,
+    framework: Entity<TextInput>,
+    extra_shards_dir: Entity<TextInput>,
+    shard_output: Entity<TextInput>,
+    judge_prompt: Entity<TextInput>,
+    judge_source: Entity<TextInput>,
+    judge_model: Entity<TextInput>,
+    judge_endpoint: Entity<TextInput>,
+    scripted_llm: Entity<TextInput>,
+    scripted_judge_llm: Entity<TextInput>,
     options: RunOptions,
 }
 
@@ -85,67 +113,83 @@ impl Settings {
             num_ctx: cx.new(|cx| TextInput::new(cx, "8192", false, false)),
             max_milestones: cx.new(|cx| TextInput::new(cx, "8", false, false)),
             max_retries: cx.new(|cx| TextInput::new(cx, "3", false, false)),
+            framework: cx.new(|cx| TextInput::new(cx, "name@version", false, false)),
+            extra_shards_dir: cx.new(|cx| TextInput::new(cx, "Directory path", false, false)),
+            shard_output: cx.new(|cx| TextInput::new(cx, "Archive path", false, false)),
+            judge_prompt: cx.new(|cx| TextInput::new(cx, "Review instructions", true, false)),
+            judge_source: cx
+                .new(|cx| TextInput::new(cx, "api:provider or local:provider", false, false)),
+            judge_model: cx.new(|cx| TextInput::new(cx, "Judge model name", false, false)),
+            judge_endpoint: cx.new(|cx| TextInput::new(cx, "Endpoint URL", false, false)),
+            scripted_llm: cx.new(|cx| TextInput::new(cx, "Path to JSON file", false, false)),
+            scripted_judge_llm: cx.new(|cx| TextInput::new(cx, "Path to JSON file", false, false)),
             options: RunOptions::default(),
         }
     }
 
-    fn selected_model(&self, cx: &App) -> Option<(Provider, String)> {
-        Some((self.provider?, nonempty(self.model.read(cx).value())?))
+    fn apply_home_defaults(&mut self, config: &GlobalConfig, cx: &mut App) {
+        self.set_model_fields(
+            config.default_model_source.as_deref(),
+            config.default_model_name.as_deref(),
+            cx,
+        );
     }
 
-    fn apply_workspace(&mut self, workspace: &WorkspaceSnapshot, cx: &mut App) {
-        self.provider = None;
-        self.language = workspace.spec.as_ref().map(|spec| spec.language);
-        let mut endpoint = String::new();
-        let mut model = String::new();
-        let mut verifiers = String::new();
-        if let Some(spec) = workspace.spec.as_ref() {
-            match ModelSource::from_spec_label(&spec.model_source) {
-                Ok(ModelSource::Local { provider, base_url }) => {
-                    self.provider = Some(Provider::Local(provider));
-                    endpoint = base_url.unwrap_or_default();
+    fn set_model_fields(&mut self, source: Option<&str>, model: Option<&str>, cx: &mut App) {
+        let (provider, endpoint) =
+            match source.and_then(|source| ModelSource::from_spec_label(source).ok()) {
+                Some(ModelSource::Local { provider, base_url }) => {
+                    (Some(Provider::Local(provider)), base_url)
                 }
-                Ok(ModelSource::Api {
+                Some(ModelSource::Api {
                     provider, base_url, ..
-                }) => {
-                    self.provider = Some(Provider::Api(provider));
-                    endpoint = base_url.unwrap_or_default();
-                }
-                Err(_) => {}
-            }
-            model.clone_from(&spec.model_name);
-            verifiers = spec.effective_verify_cmds().join("\n");
-        }
+                }) => (Some(Provider::Api(provider)), base_url),
+                None => (None, None),
+            };
+        self.provider = provider;
+        let model = model.unwrap_or_default().to_owned();
         self.model
             .update(cx, |input, cx| input.set_value(model, cx));
-        self.endpoint
-            .update(cx, |input, cx| input.set_value(endpoint, cx));
-        self.verifiers
-            .update(cx, |input, cx| input.set_value(verifiers, cx));
+        self.endpoint.update(cx, |input, cx| {
+            input.set_value(endpoint.unwrap_or_default(), cx)
+        });
         self.key
             .update(cx, |input, cx| input.set_value(String::new(), cx));
     }
 
-    fn verifier_override(&self, cx: &App) -> Option<Vec<String>> {
-        let commands: Vec<String> = self
-            .verifiers
-            .read(cx)
-            .value()
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect();
-        (!commands.is_empty()).then_some(commands)
+    fn apply_workspace(&mut self, workspace: &WorkspaceSnapshot, cx: &mut App) {
+        let spec = workspace.spec.as_ref();
+        self.language = spec.map(|spec| spec.language);
+        self.set_model_fields(
+            spec.map(|spec| spec.model_source.as_str()),
+            spec.map(|spec| spec.model_name.as_str()),
+            cx,
+        );
+        self.verifiers.update(cx, |input, cx| {
+            input.set_value(
+                spec.map(|spec| spec.effective_verify_cmds().join("\n"))
+                    .unwrap_or_default(),
+                cx,
+            );
+        });
+        self.framework.update(cx, |input, cx| {
+            let framework = spec
+                .and_then(|spec| spec.framework.as_ref().zip(spec.framework_version.as_ref()))
+                .map(|(name, version)| format!("{name}@{version}"))
+                .unwrap_or_default();
+            input.set_value(framework, cx);
+        });
     }
 
-    fn run_request(
-        &self,
-        root: PathBuf,
-        prompt: String,
-        (provider, model_name): (Provider, String),
-        cx: &App,
-    ) -> Result<RunRequest> {
+    fn verifier_override(&self, cx: &App) -> Option<Vec<String>> {
+        verification_commands(self.verifiers.read(cx).value())
+    }
+
+    fn model_selection(&self, cx: &App) -> Result<Option<ModelConfig>> {
+        let Some((provider, model_name)) = self.provider.zip(nonempty(self.model.read(cx).value()))
+        else {
+            return Ok(None);
+        };
         let base_url = nonempty(self.endpoint.read(cx).value());
         let source = match provider {
             Provider::Local(provider) => ModelSource::Local { provider, base_url },
@@ -155,30 +199,96 @@ impl Settings {
                 api_key: None,
             },
         };
+        Ok(Some(ModelConfig::new(source, model_name)?))
+    }
+
+    fn model_config(&self, cx: &App) -> Result<Option<ModelConfig>> {
+        let Some(model) = self.model_selection(cx)? else {
+            return Ok(None);
+        };
         let temperature = number::<f64>(&self.temperature, "temperature", cx)?;
         if temperature.is_some_and(|value| !value.is_finite() || value < 0.0) {
             bail!("Temperature must be a finite, non-negative number.");
         }
-        let model = ModelConfig::new(source, model_name)?
-            .with_temperature(temperature)
-            .with_max_tokens(number(&self.max_tokens, "output token limit", cx)?)
-            .with_num_ctx(if provider == Provider::Local(LocalProvider::Ollama) {
-                number(&self.num_ctx, "Ollama context size", cx)?
-            } else {
-                None
-            });
+        let use_num_ctx = self.provider == Some(Provider::Local(LocalProvider::Ollama));
+        Ok(Some(
+            model
+                .with_temperature(temperature)
+                .with_max_tokens(number(&self.max_tokens, "output token limit", cx)?)
+                .with_num_ctx(if use_num_ctx {
+                    number(&self.num_ctx, "Ollama context size", cx)?
+                } else {
+                    None
+                }),
+        ))
+    }
+
+    fn framework_override(&self, cx: &App) -> Result<Option<FrameworkSpec>> {
+        nonempty(self.framework.read(cx).value())
+            .map(|framework| FrameworkSpec::parse(&framework))
+            .transpose()
+    }
+
+    fn shards_dir(&self, cx: &App) -> Option<PathBuf> {
+        input_path(&self.extra_shards_dir, cx)
+    }
+
+    fn judge_model_config(&self, cx: &App) -> Result<Option<ModelConfig>> {
+        let source = nonempty(self.judge_source.read(cx).value());
+        let name = nonempty(self.judge_model.read(cx).value());
+        let endpoint = nonempty(self.judge_endpoint.read(cx).value());
+        if source.is_none() && name.is_none() && endpoint.is_none() {
+            return Ok(None);
+        }
+        let (Some(source), Some(name)) = (source, name) else {
+            bail!(
+                "Enter a Judge source and model name, or leave them blank to reuse the run model."
+            );
+        };
+        let mut source = ModelSource::from_spec_label(&source)?;
+        if let Some(endpoint) = endpoint {
+            match &mut source {
+                ModelSource::Local { base_url, .. } | ModelSource::Api { base_url, .. } => {
+                    *base_url = Some(endpoint)
+                }
+            }
+        }
+        Ok(Some(ModelConfig::new(source, name)?))
+    }
+
+    fn run_request(
+        &self,
+        root: PathBuf,
+        prompt: String,
+        mode: ExecutionMode,
+        model: ModelConfig,
+        cx: &App,
+    ) -> Result<RunRequest> {
         let mut options = self.options.clone();
         options.max_milestones = number(&self.max_milestones, "milestone limit", cx)?.unwrap_or(8);
-        options.max_retries = number(&self.max_retries, "repair limit", cx)?.unwrap_or(3);
+        options.scripted_llm = input_path(&self.scripted_llm, cx);
+        if mode == ExecutionMode::Build {
+            options.max_retries = number(&self.max_retries, "repair limit", cx)?.unwrap_or(3);
+            if options.judge {
+                options.judge_prompt = nonempty(self.judge_prompt.read(cx).value());
+                options.scripted_judge_llm = input_path(&self.scripted_judge_llm, cx);
+                if options.scripted_judge_llm.is_none() {
+                    options.judge_model = self.judge_model_config(cx)?;
+                }
+            }
+        }
         if options.max_milestones == 0 {
             bail!("The milestone limit must be at least one.");
         }
         Ok(RunRequest {
             root,
             prompt,
+            mode,
             model: Some(model),
             language: self.language,
             verify_cmds: self.verifier_override(cx),
+            framework: self.framework_override(cx)?,
+            shards_dir: self.shards_dir(cx),
             options,
         })
     }
@@ -187,6 +297,20 @@ impl Settings {
 fn nonempty(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn input_path(input: &Entity<TextInput>, cx: &App) -> Option<PathBuf> {
+    nonempty(input.read(cx).value()).map(PathBuf::from)
+}
+
+fn verification_commands(value: &str) -> Option<Vec<String>> {
+    let commands: Vec<String> = value
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    (!commands.is_empty()).then_some(commands)
 }
 
 fn number<T: FromStr>(input: &Entity<TextInput>, name: &str, cx: &App) -> Result<Option<T>> {
@@ -203,6 +327,11 @@ fn number<T: FromStr>(input: &Entity<TextInput>, name: &str, cx: &App) -> Result
 struct SisuApp {
     worker: Worker,
     workspace: Option<Box<WorkspaceSnapshot>>,
+    workspace_creation: WorkspaceCreation,
+    creating: bool,
+    home: Option<HomeSnapshot>,
+    home_install_dir: Entity<TextInput>,
+    home_shard_paths: Entity<TextInput>,
     providers: Vec<ProviderAuthStatus>,
     telemetry: BTreeMap<i64, RerankLogRecord>,
     prompt: Entity<TextInput>,
@@ -211,6 +340,9 @@ struct SisuApp {
     history_diff: Option<(String, Option<String>)>,
     timeline: RunTimeline,
     timeline_scroll: ScrollHandle,
+    setup_steps: Vec<String>,
+    setup_open: bool,
+    mode: ExecutionMode,
     activity: Activity,
     busy: bool,
     close_after_run: bool,
@@ -260,14 +392,30 @@ impl SisuApp {
         let mut app = Self {
             worker,
             workspace: None,
+            workspace_creation: WorkspaceCreation {
+                name: cx.new(|cx| TextInput::new(cx, "Project name", false, false)),
+                parent: None,
+                language: Language::Rust,
+                framework: cx.new(|cx| TextInput::new(cx, "name@version", false, false)),
+                verifiers: cx.new(|cx| TextInput::new(cx, "One command per line", true, false)),
+            },
+            creating: false,
+            home: None,
+            home_install_dir: cx
+                .new(|cx| TextInput::new(cx, "Installation directory", false, false)),
+            home_shard_paths: cx
+                .new(|cx| TextInput::new(cx, "One directory per line", true, false)),
             providers: Vec::new(),
             telemetry: BTreeMap::new(),
-            prompt: cx.new(|cx| TextInput::new(cx, "Describe what to build…", true, false)),
+            prompt: cx.new(|cx| TextInput::new(cx, "Describe the task…", true, false)),
             settings,
             panel: None,
             history_diff: None,
             timeline: RunTimeline::default(),
             timeline_scroll: ScrollHandle::new(),
+            setup_steps: Vec::new(),
+            setup_open: false,
+            mode: ExecutionMode::Build,
             activity: Activity::Idle,
             busy: false,
             close_after_run: false,
@@ -310,6 +458,7 @@ impl SisuApp {
                     if self.activity != Activity::Idle || self.busy {
                         self.activity = Activity::Idle;
                         self.busy = false;
+                        self.creating = false;
                         self.notice =
                             Some((true, "The backend worker stopped unexpectedly.".to_owned()));
                         cx.notify();
@@ -329,8 +478,18 @@ impl SisuApp {
                         self.timeline_scroll.set_offset(gpui::point(px(0.), px(0.)));
                         self.history_diff = None;
                         self.telemetry.clear();
+                        self.setup_steps.clear();
+                        self.setup_open = false;
                         if self.workspace.is_some() || workspace.spec.is_some() {
                             self.settings.apply_workspace(&workspace, cx);
+                            if self.settings.provider.is_none()
+                                && let Some(home) = &self.home
+                            {
+                                self.settings.apply_home_defaults(&home.config, cx);
+                            }
+                        }
+                        if let Some(spec) = workspace.spec.as_ref() {
+                            self.mode = spec.mode;
                         }
                         let goal = workspace
                             .spec
@@ -346,9 +505,70 @@ impl SisuApp {
                     }
                     self.workspace = Some(workspace);
                     self.busy = false;
+                    if self.creating {
+                        self.creating = false;
+                        for field in [
+                            &self.workspace_creation.name,
+                            &self.workspace_creation.framework,
+                            &self.workspace_creation.verifiers,
+                        ] {
+                            field.update(cx, |input, cx| input.set_value(String::new(), cx));
+                        }
+                        if self.panel == Some(Panel::Create) {
+                            self.close_panel(window, cx);
+                        }
+                    }
+                }
+                Event::Home(home) => {
+                    let changed = self.home.as_ref().is_none_or(|old| old.root != home.root);
+                    let config_paths_changed = self.home.as_ref().is_none_or(|old| {
+                        old.config.install_dir != home.config.install_dir
+                            || old.config.shard_search_paths != home.config.shard_search_paths
+                    });
+                    if changed || config_paths_changed {
+                        self.home_install_dir.update(cx, |input, cx| {
+                            let path = home
+                                .config
+                                .install_dir
+                                .as_ref()
+                                .map(|path| path.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            input.set_value(path, cx);
+                        });
+                        self.home_shard_paths.update(cx, |input, cx| {
+                            let paths = home
+                                .config
+                                .shard_search_paths
+                                .iter()
+                                .map(|path| path.to_string_lossy())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            input.set_value(paths, cx);
+                        });
+                    }
+                    if self.panel != Some(Panel::Create) {
+                        self.workspace_creation.language =
+                            home.config.default_language.unwrap_or(Language::Rust);
+                    }
+                    if changed {
+                        let has_workspace_model = self
+                            .workspace
+                            .as_ref()
+                            .and_then(|workspace| workspace.spec.as_ref())
+                            .is_some_and(|spec| {
+                                !spec.model_source.is_empty() && !spec.model_name.is_empty()
+                            });
+                        if !has_workspace_model {
+                            self.settings.apply_home_defaults(&home.config, cx);
+                        }
+                    }
+                    self.home = Some(home);
                 }
                 Event::Providers(statuses) => {
                     self.providers = statuses;
+                }
+                Event::Setup(steps) => {
+                    self.setup_steps = steps;
                 }
                 Event::Progress(event) => {
                     self.timeline.apply(*event);
@@ -390,6 +610,7 @@ impl SisuApp {
                     }
                     self.notice = Some((true, message));
                     self.busy = false;
+                    self.creating = false;
                 }
             }
         }
@@ -402,18 +623,39 @@ impl SisuApp {
     }
 
     fn pick(&mut self, directory: bool, cx: &mut Context<Self>) {
+        self.choose_path(
+            if directory {
+                PathChoice::Workspace
+            } else {
+                PathChoice::ShardPack
+            },
+            cx,
+        );
+    }
+
+    fn pick_workspace_parent(&mut self, cx: &mut Context<Self>) {
+        self.choose_path(PathChoice::WorkspaceParent, cx);
+    }
+
+    fn pick_home(&mut self, cx: &mut Context<Self>) {
+        self.choose_path(PathChoice::SisuHome, cx);
+    }
+
+    fn choose_path(&mut self, choice: PathChoice, cx: &mut Context<Self>) {
         if self.busy || self.activity != Activity::Idle {
             return;
         }
+        let files = matches!(choice, PathChoice::ShardPack);
         let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: !directory,
-            directories: directory,
+            files,
+            directories: !files,
             multiple: false,
             prompt: Some(
-                if directory {
-                    "Open workspace"
-                } else {
-                    "Choose a JSONL knowledge pack"
+                match choice {
+                    PathChoice::Workspace => "Open workspace",
+                    PathChoice::WorkspaceParent => "Choose where to create the workspace",
+                    PathChoice::SisuHome => "Choose Sisu home",
+                    PathChoice::ShardPack => "Choose a JSONL knowledge pack",
                 }
                 .into(),
             ),
@@ -427,13 +669,18 @@ impl SisuApp {
                 match result {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.into_iter().next() {
-                            let request = if directory {
-                                Request::Inspect(path)
-                            } else {
-                                Request::PackShard {
-                                    input: path,
-                                    output: None,
+                            let request = match choice {
+                                PathChoice::Workspace => Request::Inspect(path),
+                                PathChoice::WorkspaceParent => {
+                                    app.workspace_creation.parent = Some(path);
+                                    cx.notify();
+                                    return;
                                 }
+                                PathChoice::SisuHome => Request::SetHome(Some(path)),
+                                PathChoice::ShardPack => Request::PackShard {
+                                    input: path,
+                                    output: input_path(&app.settings.shard_output, cx),
+                                },
                             };
                             app.submit(request, true, cx);
                         }
@@ -447,6 +694,103 @@ impl SisuApp {
             });
         })
         .detach();
+    }
+
+    fn create_workspace(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.activity != Activity::Idle {
+            return;
+        }
+        let request = (|| {
+            let parent = self
+                .workspace_creation
+                .parent
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Choose where to create the workspace."))?;
+            let name = nonempty(self.workspace_creation.name.read(cx).value())
+                .ok_or_else(|| anyhow::anyhow!("Enter a workspace name."))?;
+            let framework = nonempty(self.workspace_creation.framework.read(cx).value())
+                .map(|value| FrameworkSpec::parse(&value))
+                .transpose()?;
+            Ok(CreateRequest {
+                parent,
+                name,
+                language: self.workspace_creation.language,
+                model: None,
+                framework,
+                verify_cmds: verification_commands(
+                    self.workspace_creation.verifiers.read(cx).value(),
+                ),
+                shards_dir: self.settings.shards_dir(cx),
+            })
+        })();
+        match request {
+            Ok(request) => self.creating = self.submit(Request::Create(request), true, cx),
+            Err(error) => self.show_error(error, cx),
+        }
+    }
+
+    fn reset_home(&mut self, cx: &mut Context<Self>) {
+        if self.activity == Activity::Idle && !self.busy {
+            self.submit(Request::SetHome(None), true, cx);
+        }
+    }
+
+    fn save_defaults(&mut self, clear: bool, cx: &mut Context<Self>) {
+        if self.busy || self.activity != Activity::Idle {
+            return;
+        }
+        let language = if clear { None } else { self.settings.language };
+        let model = if clear {
+            Ok(None)
+        } else {
+            self.settings.model_selection(cx)
+        };
+        match model {
+            Ok(model) if clear || model.is_some() || language.is_some() => {
+                self.submit(Request::SaveDefaults { model, language }, true, cx);
+            }
+            Ok(_) => self.show_error(
+                anyhow::anyhow!("Choose a model or language to save as a default."),
+                cx,
+            ),
+            Err(error) => self.show_error(error, cx),
+        }
+    }
+
+    fn save_home_paths(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.activity != Activity::Idle {
+            return;
+        }
+        let install_dir = input_path(&self.home_install_dir, cx);
+        let shard_search_paths = self
+            .home_shard_paths
+            .read(cx)
+            .value()
+            .lines()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        self.submit(
+            Request::SaveHomePaths {
+                install_dir,
+                shard_search_paths,
+            },
+            true,
+            cx,
+        );
+    }
+
+    fn select_mode(&mut self, mode: ExecutionMode, cx: &mut Context<Self>) {
+        if self.activity == Activity::Idle && !self.busy {
+            self.mode = mode;
+            cx.notify();
+        }
+    }
+
+    fn show_error(&mut self, error: anyhow::Error, cx: &mut Context<Self>) {
+        self.notice = Some((true, error.to_string()));
+        cx.notify();
     }
 
     fn run(&mut self, cx: &mut Context<Self>) {
@@ -463,27 +807,35 @@ impl SisuApp {
             cx.notify();
             return;
         }
-        let Some(model) = self.settings.selected_model(cx) else {
-            self.panel = Some(Panel::Settings);
-            self.notice = Some((true, "Choose a provider and enter a model.".to_owned()));
-            cx.notify();
-            return;
+        let model = match self.settings.model_config(cx) {
+            Ok(Some(model)) => model,
+            Ok(None) => {
+                self.panel = Some(Panel::Settings);
+                self.show_error(anyhow::anyhow!("Choose a provider and enter a model."), cx);
+                return;
+            }
+            Err(error) => {
+                self.panel = Some(Panel::Settings);
+                self.show_error(error, cx);
+                return;
+            }
         };
-        let request =
-            match self
-                .settings
-                .run_request(workspace.root.clone(), prompt.clone(), model, cx)
-            {
-                Ok(request) => request,
-                Err(error) => {
-                    self.notice = Some((true, error.to_string()));
-                    cx.notify();
-                    return;
-                }
-            };
+        let request = match self.settings.run_request(
+            workspace.root.clone(),
+            prompt.clone(),
+            self.mode,
+            model,
+            cx,
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                self.show_error(error, cx);
+                return;
+            }
+        };
         if self.submit(Request::Run(request), false, cx) {
             self.activity = Activity::Running;
-            self.timeline.start(prompt);
+            self.timeline.start(prompt, self.mode);
             self.timeline_scroll.scroll_to_bottom();
             cx.notify();
         }
